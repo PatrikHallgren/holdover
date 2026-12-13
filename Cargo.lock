@@ -1564,6 +1564,9 @@ dependencies = [
 [[package]]
 name = "holdover-theme"
 version = "1.5.11"
+dependencies = [
+ "serde_json",
+]
 
 [[package]]
 name = "html5ever"

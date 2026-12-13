@@ -5,7 +5,7 @@
 //! [`classify_pair`] is the field-level rule, and [`classify`] applies it to a
 //! whole record using the sync base from the last export or import.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 
 use serde_json::{json, Map, Value};
 
@@ -296,9 +296,13 @@ pub fn classify(
                 return later_same_device(local, remote);
             }
             // This computer has not edited since the ancestor, so the other
-            // computer's copy is the change. An equal clock is still that change.
-            if time_before(&remote.updated_at, &local.updated_at) {
-                return MergeStatus::Unchanged;
+            // computer's copy is the change. Do not silently drop a one-sided
+            // edit due to clock skew: accept a strictly higher revision, and
+            // surface an earlier-clock non-advancing revision as a conflict.
+            if time_before(&remote.updated_at, &local.updated_at)
+                && remote.revision <= local.revision
+            {
+                return MergeStatus::Conflict;
             }
             return classify_pair(false, true, false, is_deleted(local), is_deleted(remote));
         }
@@ -406,12 +410,12 @@ pub fn effect(
         }),
         Resolution::KeepMine => Ok(Effect {
             write: None,
-            bases: keep_mine_bases(row),
+            bases: keep_mine_bases(row, existing),
         }),
         Resolution::KeepBoth => {
             let stamp = copy.ok_or(SyncError::BadRecord("copy"))?;
             let copied = copied_record(&row.remote, stamp);
-            let mut bases = keep_mine_bases(row);
+            let mut bases = keep_mine_bases(row, existing);
             bases.push((copied.id.clone(), SyncBase::from_record(&copied)));
             Ok(Effect {
                 write: Some(copied),
@@ -529,14 +533,13 @@ pub fn parse_bundle_doc(value: &Value) -> Result<BundleDoc, SyncError> {
     }
     let records_value = object.get("records").ok_or(SyncError::Corrupt)?;
     let records_array = records_value.as_array().ok_or(SyncError::Corrupt)?;
-    let mut records = Vec::new();
-    let mut seen_ids = Vec::new();
+    let mut records = Vec::with_capacity(records_array.len());
+    let mut seen_ids = HashSet::with_capacity(records_array.len());
     for item in records_array {
         let record = parse_record(item)?;
-        if seen_ids.iter().any(|id: &String| id == &record.id) {
+        if !seen_ids.insert(record.id.clone()) {
             return Err(SyncError::DuplicateId(record.id));
         }
-        seen_ids.push(record.id.clone());
         records.push(record);
     }
     let place = object.get("place").cloned().unwrap_or(Value::Null);
@@ -746,20 +749,28 @@ fn anchor_base(row: &MergeRow) -> Vec<(String, SyncBase)> {
     vec![(row.id.clone(), SyncBase::from_record(record))]
 }
 
-fn keep_mine_bases(row: &MergeRow) -> Vec<(String, SyncBase)> {
+fn keep_mine_bases(row: &MergeRow, existing: Option<&SyncBase>) -> Vec<(String, SyncBase)> {
     let Some(local) = row.local.as_ref() else {
         return Vec::new();
     };
-    let mut base = SyncBase::from_record(local);
-    if local.device_id != row.remote.device_id {
+    let mut base = match existing {
+        Some(prior) if matches_base(local, prior) => prior.clone(),
+        _ => SyncBase::from_record(local),
+    };
+    if local.device_id != row.remote.device_id
+        && !base.devices.iter().any(|id| id == &row.remote.device_id)
+    {
         base.devices.push(row.remote.device_id.clone());
     }
-    base.seen.push(SeenRevision {
+    let seen = SeenRevision {
         device_id: row.remote.device_id.clone(),
         revision: row.remote.revision,
         updated_at: row.remote.updated_at.clone(),
         deleted: is_deleted(&row.remote),
-    });
+    };
+    if !base.seen.contains(&seen) {
+        base.seen.push(seen);
+    }
     vec![(row.id.clone(), base)]
 }
 
@@ -776,15 +787,30 @@ pub fn later_time(left: &str, right: &str) -> bool {
     clock_key(left) > clock_key(right)
 }
 
-/// Second-precision stamps and millisecond stamps from the same second order
-/// with the fraction. A missing fraction is `.000`.
+/// Normalize fractional seconds to fixed 9-digit width so timestamps with
+/// different precisions (e.g. `.1Z`, `.199Z`, `.500Z`, `Z`) compare accurately.
 fn clock_key(text: &str) -> String {
-    if text.contains('.') {
-        return text.to_string();
+    if let Some((prefix, rest)) = text.split_once('.') {
+        let digits_end = rest.bytes().take_while(|b| b.is_ascii_digit()).count();
+        let frac = &rest[..digits_end];
+        let suffix = &rest[digits_end..];
+        let mut out = String::with_capacity(prefix.len() + 1 + 9 + suffix.len());
+        out.push_str(prefix);
+        out.push('.');
+        let mut count = 0;
+        for ch in frac.chars().take(9) {
+            out.push(ch);
+            count += 1;
+        }
+        for _ in count..9 {
+            out.push('0');
+        }
+        out.push_str(suffix);
+        return out;
     }
     match text.strip_suffix('Z') {
-        Some(prefix) => format!("{prefix}.000Z"),
-        None => format!("{text}.000"),
+        Some(prefix) => format!("{prefix}.000000000Z"),
+        None => format!("{text}.000000000"),
     }
 }
 
@@ -1058,8 +1084,94 @@ mod tests {
         other.updated_at = "2026-10-21T00:00:02Z".into();
         assert_eq!(
             classify(Some(&current), &other, Some(&base), true),
-            MergeStatus::Unchanged
+            MergeStatus::Conflict
         );
+    }
+
+    #[test]
+    fn clock_skew_does_not_drop_one_sided_edit() {
+        let original = record("1", "a", 1, "2026-10-21T00:00:10Z", false, "Alpha");
+        let base = SyncBase::from_record(&original);
+        let mut remote = original.clone();
+        remote.device_id = "b".into();
+        remote.revision = 2;
+        // Peer clock is behind local clock.
+        remote.updated_at = "2026-10-21T00:00:05Z".into();
+        remote.body["label"] = json!("Edited on skewed peer");
+        assert_eq!(
+            classify(Some(&original), &remote, Some(&base), true),
+            MergeStatus::Updated
+        );
+    }
+
+    #[test]
+    fn clock_key_handles_variable_fractional_precision() {
+        assert!(later_time(
+            "2026-10-21T00:00:01.199Z",
+            "2026-10-21T00:00:01.1Z"
+        ));
+        assert!(!later_time(
+            "2026-10-21T00:00:01.1Z",
+            "2026-10-21T00:00:01.199Z"
+        ));
+        assert!(!later_time(
+            "2026-10-21T00:00:01.5Z",
+            "2026-10-21T00:00:01.500Z"
+        ));
+        assert!(!later_time(
+            "2026-10-21T00:00:01.500Z",
+            "2026-10-21T00:00:01.5Z"
+        ));
+        assert!(!later_time(
+            "2026-10-21T00:00:01Z",
+            "2026-10-21T00:00:01.000Z"
+        ));
+    }
+
+    #[test]
+    fn keep_mine_and_keep_both_preserve_existing_base_metadata() {
+        let local = record("1", "a", 2, "2026-10-21T00:00:03Z", false, "Mine");
+        let remote_b = record("1", "b", 2, "2026-10-21T00:00:04Z", false, "From B");
+        let remote_c = record("1", "c", 2, "2026-10-21T00:00:05Z", false, "From C");
+        let mut prior = SyncBase::from_record(&local);
+        prior.fields.insert(
+            "label".into(),
+            FieldStamp {
+                updated_at: local.updated_at.clone(),
+                device_id: "a".into(),
+                revision: 2,
+            },
+        );
+        let rows_b = merge_plan(
+            std::slice::from_ref(&local),
+            std::slice::from_ref(&remote_b),
+            &BTreeMap::from([("1".into(), prior.clone())]),
+            true,
+        );
+        let eff_b = effect(&rows_b[0], Some(Resolution::KeepMine), None, Some(&prior)).unwrap();
+        let base_after_b = &eff_b.bases[0].1;
+        assert!(base_after_b.fields.contains_key("label"));
+        assert!(base_after_b.devices.contains(&"b".to_string()));
+        assert_eq!(base_after_b.seen.len(), 1);
+
+        let rows_c = merge_plan(
+            std::slice::from_ref(&local),
+            std::slice::from_ref(&remote_c),
+            &BTreeMap::from([("1".into(), base_after_b.clone())]),
+            true,
+        );
+        let eff_c = effect(
+            &rows_c[0],
+            Some(Resolution::KeepMine),
+            None,
+            Some(base_after_b),
+        )
+        .unwrap();
+        let base_after_c = &eff_c.bases[0].1;
+        assert!(base_after_c.fields.contains_key("label"));
+        assert!(base_after_c.devices.contains(&"b".to_string()));
+        assert!(base_after_c.devices.contains(&"c".to_string()));
+        assert_eq!(base_after_c.seen.len(), 2);
     }
 
     #[test]

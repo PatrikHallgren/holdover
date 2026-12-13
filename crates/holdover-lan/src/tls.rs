@@ -325,18 +325,29 @@ pub fn write_json(stream: &mut impl Write, value: &serde_json::Value) -> Result<
 }
 
 pub fn read_json(stream: &mut impl Read) -> Result<serde_json::Value, LanError> {
+    read_json_limit(stream, MAX_FRAME)
+}
+
+pub fn read_json_limit(
+    stream: &mut impl Read,
+    max_bytes: usize,
+) -> Result<serde_json::Value, LanError> {
     let mut len_buf = [0u8; 4];
     stream
         .read_exact(&mut len_buf)
         .map_err(|_| LanError::new("disconnected"))?;
     let len = u32::from_be_bytes(len_buf) as usize;
-    if len > MAX_FRAME {
+    if len > max_bytes {
         return Err(LanError::new("corrupt"));
     }
-    let mut buf = vec![0u8; len];
-    stream
-        .read_exact(&mut buf)
+    let mut buf = Vec::with_capacity(len.min(64 * 1024));
+    let read = stream
+        .take(len as u64)
+        .read_to_end(&mut buf)
         .map_err(|_| LanError::new("disconnected"))?;
+    if read != len {
+        return Err(LanError::new("disconnected"));
+    }
     serde_json::from_slice(&buf).map_err(|_| LanError::new("corrupt"))
 }
 
@@ -351,13 +362,39 @@ pub fn token_hash(token: &str) -> [u8; 32] {
     out
 }
 
+#[allow(deprecated)]
 pub fn ct_eq(left: &[u8], right: &[u8]) -> bool {
-    if left.len() != right.len() {
-        return false;
+    ring::constant_time::verify_slices_are_equal(left, right).is_ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::Cursor;
+
+    use super::{ct_eq, read_json_limit, write_json};
+
+    #[test]
+    fn read_json_limit_rejects_oversized_and_truncated_frames() {
+        let mut wire = Vec::new();
+        write_json(&mut wire, &serde_json::json!({"t": "hello"})).unwrap();
+        let val = read_json_limit(&mut Cursor::new(&wire), 1024).unwrap();
+        assert_eq!(val["t"], "hello");
+
+        let err = read_json_limit(&mut Cursor::new(&wire), 4).unwrap_err();
+        assert_eq!(err.code, "corrupt");
+
+        // Large declared length with truncated body must fail with disconnected, not OOM.
+        let mut fake = Vec::new();
+        fake.extend_from_slice(&(16 * 1024 * 1024u32).to_be_bytes());
+        fake.extend_from_slice(b"short");
+        let err = read_json_limit(&mut Cursor::new(&fake), 32 * 1024 * 1024).unwrap_err();
+        assert_eq!(err.code, "disconnected");
     }
-    let mut diff = 0u8;
-    for (a, b) in left.iter().zip(right.iter()) {
-        diff |= a ^ b;
+
+    #[test]
+    fn ct_eq_matches_slices() {
+        assert!(ct_eq(b"secret", b"secret"));
+        assert!(!ct_eq(b"secret", b"secreT"));
+        assert!(!ct_eq(b"secret", b"sec"));
     }
-    diff == 0
 }

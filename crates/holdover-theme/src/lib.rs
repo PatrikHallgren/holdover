@@ -171,6 +171,8 @@ pub fn parse_colors_toml(text: &str) -> BTreeMap<String, String> {
             let quote = value.as_bytes()[start] as char;
             let rest = &value[start + 1..];
             rest.split(quote).next().unwrap_or("").to_string()
+        } else if value.starts_with('#') {
+            value.split_whitespace().next().unwrap_or("").to_string()
         } else {
             value.split('#').next().unwrap_or("").trim().to_string()
         };
@@ -215,28 +217,9 @@ pub fn tokens_from_colors(colors: &BTreeMap<String, String>) -> Palette {
         control_border: String::new(),
     };
     let mut tokens = tokens;
-    let backgrounds = [tokens.background.as_str(), tokens.surface.as_str()];
-    let toward = tokens.text.clone();
-    // Hints, warnings, and the focus ring have to stay readable on both
-    // surfaces. A theme colour that fails is mixed toward the foreground.
-    tokens.text_secondary = lift_contrast(&tokens.text_secondary, &backgrounds, 4.5, &toward);
-    tokens.warning = lift_contrast(&tokens.warning, &backgrounds, 4.5, &toward);
-    tokens.error = lift_contrast(&tokens.error, &backgrounds, 4.5, &toward);
-    tokens.focus = lift_contrast(&tokens.focus, &backgrounds, 3.0, &toward);
+    lift_page_tokens(&mut tokens);
     finish_b_tokens(&mut tokens, colors);
-    let mut contrast_warnings = Vec::new();
-    let text_on_bg = contrast_ratio(&tokens.text, &tokens.background);
-    if text_on_bg < 4.5 {
-        contrast_warnings.push(format!(
-            "text on background is {text_on_bg:.2}:1, below 4.5:1"
-        ));
-    }
-    let text_on_surface = contrast_ratio(&tokens.text, &tokens.surface);
-    if text_on_surface < 4.5 {
-        contrast_warnings.push(format!(
-            "text on surface is {text_on_surface:.2}:1, below 4.5:1"
-        ));
-    }
+    let contrast_warnings = compute_contrast_warnings(&tokens);
     Palette {
         tokens,
         source: PaletteSource::ColorsToml,
@@ -258,11 +241,19 @@ pub fn bundled_palette(mode: &str) -> Palette {
 /// GTK text scale. `HOLDOVER_TEXT_SCALE` wins so tests and a missing desktop
 /// stay deterministic. Whether WebKitGTK follows the GTK setting by itself was
 /// not measured here; see docs/M0-SPIKE.md.
+fn valid_text_scale(scale: f64) -> Option<f64> {
+    if scale.is_finite() && (0.5..=4.0).contains(&scale) {
+        Some(scale)
+    } else {
+        None
+    }
+}
+
 pub fn text_scale_factor() -> f64 {
     if let Ok(value) = std::env::var("HOLDOVER_TEXT_SCALE") {
         if let Ok(scale) = value.parse::<f64>() {
-            if scale > 0.0 {
-                return scale;
+            if let Some(valid) = valid_text_scale(scale) {
+                return valid;
             }
         }
     }
@@ -305,6 +296,34 @@ pub fn contrast_ratio(a: &str, b: &str) -> f64 {
     (hi + 0.05) / (lo + 0.05)
 }
 
+fn lift_page_tokens(tokens: &mut Tokens) {
+    let backgrounds = [tokens.background.as_str(), tokens.surface.as_str()];
+    let toward = tokens.text.clone();
+    // Hints, warnings, and the focus ring have to stay readable on both
+    // surfaces. A theme colour that fails is mixed toward the foreground.
+    tokens.text_secondary = lift_contrast(&tokens.text_secondary, &backgrounds, 4.5, &toward);
+    tokens.warning = lift_contrast(&tokens.warning, &backgrounds, 4.5, &toward);
+    tokens.error = lift_contrast(&tokens.error, &backgrounds, 4.5, &toward);
+    tokens.focus = lift_contrast(&tokens.focus, &backgrounds, 3.0, &toward);
+}
+
+fn compute_contrast_warnings(tokens: &Tokens) -> Vec<String> {
+    let mut contrast_warnings = Vec::new();
+    let text_on_bg = contrast_ratio(&tokens.text, &tokens.background);
+    if text_on_bg < 4.5 {
+        contrast_warnings.push(format!(
+            "text on background is {text_on_bg:.2}:1, below 4.5:1"
+        ));
+    }
+    let text_on_surface = contrast_ratio(&tokens.text, &tokens.surface);
+    if text_on_surface < 4.5 {
+        contrast_warnings.push(format!(
+            "text on surface is {text_on_surface:.2}:1, below 4.5:1"
+        ));
+    }
+    contrast_warnings
+}
+
 fn load_rendered(paths: &ThemePaths) -> Option<Palette> {
     let text = fs::read_to_string(paths.holdover_json()).ok()?;
     let value: FlatJson = parse_flat_json(&text)?;
@@ -320,7 +339,9 @@ fn load_rendered(paths: &ThemePaths) -> Option<Palette> {
     if let Some(border) = colors.get("border") {
         palette.tokens.border = border.clone();
     }
+    lift_page_tokens(&mut palette.tokens);
     finish_b_tokens(&mut palette.tokens, &colors);
+    palette.contrast_warnings = compute_contrast_warnings(&palette.tokens);
     palette.source = PaletteSource::RenderedTemplate;
     Some(palette)
 }
@@ -340,7 +361,9 @@ fn load_colors_toml(paths: &ThemePaths) -> Option<Palette> {
         if let Some(border) = flat.get("border") {
             palette.tokens.border = border.clone();
         }
+        lift_page_tokens(&mut palette.tokens);
         finish_b_tokens(&mut palette.tokens, &flat);
+        palette.contrast_warnings = compute_contrast_warnings(&palette.tokens);
     }
     palette.source = PaletteSource::ColorsToml;
     Some(palette)
@@ -397,20 +420,18 @@ fn hex_or(colors: &BTreeMap<String, String>, key: &str, fallback: &str) -> Strin
 type FlatJson = BTreeMap<String, String>;
 
 fn parse_flat_json(text: &str) -> Option<BTreeMap<String, String>> {
+    let parsed: serde_json::Value = serde_json::from_str(text).ok()?;
+    let obj = parsed.as_object()?;
     let mut out = BTreeMap::new();
-    let text = text.trim().trim_start_matches('{').trim_end_matches('}');
-    for part in text.split(',') {
-        let part = part.trim();
-        if part.is_empty() {
-            continue;
-        }
-        let (key, value) = part.split_once(':')?;
-        let key = key.trim().trim_matches('"').to_string();
-        let value = value.trim().trim_matches('"').to_string();
+    for (key, value) in obj {
         if key.is_empty() {
             return None;
         }
-        out.insert(key, value);
+        if let Some(s) = value.as_str() {
+            out.insert(key.clone(), s.to_string());
+        } else if value.is_number() || value.is_boolean() {
+            out.insert(key.clone(), value.to_string());
+        }
     }
     if out.is_empty() {
         None
@@ -635,7 +656,7 @@ fn hex_to_rgb(hex: &str) -> Option<String> {
 
 fn parse_hex(hex: &str) -> Option<(u8, u8, u8)> {
     let hex = hex.trim().trim_start_matches('#');
-    if hex.len() < 6 {
+    if hex.len() < 6 || !hex.is_ascii() {
         return None;
     }
     Some((
@@ -713,7 +734,8 @@ fn gsettings_text_scale() -> Option<f64> {
         return None;
     }
     let text = String::from_utf8(output.stdout).ok()?;
-    text.trim().parse().ok()
+    let scale = text.trim().parse::<f64>().ok()?;
+    valid_text_scale(scale)
 }
 
 #[cfg(test)]
@@ -986,7 +1008,50 @@ bright_foreground = "#c0caf5"
     fn text_scale_reads_the_override() {
         std::env::set_var("HOLDOVER_TEXT_SCALE", "1.25");
         assert!((text_scale_factor() - 1.25).abs() < 1e-12);
+        std::env::set_var("HOLDOVER_TEXT_SCALE", "inf");
+        let fallback = text_scale_factor();
+        assert!(fallback.is_finite() && (0.5..=4.0).contains(&fallback));
+        std::env::set_var("HOLDOVER_TEXT_SCALE", "NaN");
+        let fallback_nan = text_scale_factor();
+        assert!(fallback_nan.is_finite() && (0.5..=4.0).contains(&fallback_nan));
         std::env::remove_var("HOLDOVER_TEXT_SCALE");
+    }
+
+    #[test]
+    fn parse_flat_json_handles_rgb_commas() {
+        let json = r##"{"background":"#1a1b26","background_rgb":"26,27,38","mode":"dark"}"##;
+        let parsed = parse_flat_json(json).expect("valid json with commas");
+        assert_eq!(
+            parsed.get("background").map(String::as_str),
+            Some("#1a1b26")
+        );
+        assert_eq!(
+            parsed.get("background_rgb").map(String::as_str),
+            Some("26,27,38")
+        );
+        assert_eq!(parsed.get("mode").map(String::as_str), Some("dark"));
+    }
+
+    #[test]
+    fn parse_hex_rejects_non_ascii_without_panicking() {
+        assert_eq!(parse_hex("#ééé"), None);
+        assert_eq!(parse_hex("éééééé"), None);
+        assert_eq!(parse_hex("#1a1b26"), Some((0x1a, 0x1b, 0x26)));
+    }
+
+    #[test]
+    fn parse_colors_toml_keeps_unquoted_hex_values() {
+        let toml = "background = #1a1b26\nforeground = #a9b1d6 # comment\nmode = dark # comment\n";
+        let colors = parse_colors_toml(toml);
+        assert_eq!(
+            colors.get("background").map(String::as_str),
+            Some("#1a1b26")
+        );
+        assert_eq!(
+            colors.get("foreground").map(String::as_str),
+            Some("#a9b1d6")
+        );
+        assert_eq!(colors.get("mode").map(String::as_str), Some("dark"));
     }
 
     fn sample_json(accent: &str) -> String {

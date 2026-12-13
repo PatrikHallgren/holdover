@@ -7,7 +7,9 @@
 //! unless the user picks it. Model wind is context until the user accepts the
 //! speed. There is no background polling.
 
+#[cfg(test)]
 use std::io::{Read, Write};
+#[cfg(test)]
 use std::net::TcpStream;
 use std::time::Duration;
 
@@ -133,7 +135,14 @@ pub fn fetch(
     let body = if base.starts_with("https://") {
         http_get(&url, timeout)?
     } else {
-        http_get_plain(&url, timeout)?
+        #[cfg(test)]
+        {
+            http_get_plain(&url, timeout)?
+        }
+        #[cfg(not(test))]
+        {
+            return Err(WeatherFailure::new("offline", "url"));
+        }
     };
     parse_open_meteo(&body, &utc_now())
 }
@@ -186,7 +195,14 @@ fn http_get(url: &str, timeout: Duration) -> Result<String, WeatherFailure> {
         .build();
     match agent
         .get(url)
-        .set("User-Agent", "Holdover/0.1 (personal, non-commercial)")
+        .set(
+            "User-Agent",
+            concat!(
+                "Holdover/",
+                env!("CARGO_PKG_VERSION"),
+                " (personal, non-commercial)"
+            ),
+        )
         .set("Accept", "application/json")
         .call()
     {
@@ -199,6 +215,7 @@ fn http_get(url: &str, timeout: Duration) -> Result<String, WeatherFailure> {
 }
 
 /// HTTP used by the offline and timeout tests. The public fetch uses `https`.
+#[cfg(test)]
 fn http_get_plain(url: &str, timeout: Duration) -> Result<String, WeatherFailure> {
     let rest = url
         .strip_prefix("http://")
@@ -220,7 +237,8 @@ fn http_get_plain(url: &str, timeout: Duration) -> Result<String, WeatherFailure
         .set_write_timeout(Some(timeout))
         .map_err(|err| classify_transport(&err.to_string()))?;
     let request = format!(
-        "GET /{path} HTTP/1.1\r\nHost: {host_port}\r\nUser-Agent: Holdover/0.1 (personal, non-commercial)\r\nAccept: application/json\r\nConnection: close\r\n\r\n"
+        "GET /{path} HTTP/1.1\r\nHost: {host_port}\r\nUser-Agent: Holdover/{} (personal, non-commercial)\r\nAccept: application/json\r\nConnection: close\r\n\r\n",
+        env!("CARGO_PKG_VERSION")
     );
     stream
         .write_all(request.as_bytes())
@@ -284,7 +302,7 @@ fn quantity_text(si: f64, unit: &str) -> String {
 }
 
 fn format_coord(value: f64) -> String {
-    let mut text = format!("{value:.6}");
+    let mut text = format!("{value:.3}");
     if text.contains('.') {
         while text.ends_with('0') {
             text.pop();
@@ -306,7 +324,23 @@ fn utc_now() -> String {
 
 fn parse_utc(text: &str) -> Result<i64, String> {
     let bytes = text.as_bytes();
-    if bytes.len() != 20 || bytes[10] != b'T' || bytes[19] != b'Z' {
+    if bytes.len() < 20
+        || bytes[4] != b'-'
+        || bytes[7] != b'-'
+        || bytes[10] != b'T'
+        || bytes[13] != b':'
+        || bytes[16] != b':'
+        || *bytes.last().unwrap() != b'Z'
+    {
+        return Err("time".into());
+    }
+    if bytes.len() > 20
+        && (bytes[19] != b'.'
+            || bytes.len() == 21
+            || !bytes[20..bytes.len() - 1]
+                .iter()
+                .all(|byte| byte.is_ascii_digit()))
+    {
         return Err("time".into());
     }
     let year: i64 = text[0..4].parse().map_err(|_| "time")?;
@@ -315,7 +349,12 @@ fn parse_utc(text: &str) -> Result<i64, String> {
     let hour: i64 = text[11..13].parse().map_err(|_| "time")?;
     let minute: i64 = text[14..16].parse().map_err(|_| "time")?;
     let second: i64 = text[17..19].parse().map_err(|_| "time")?;
-    if !(1..=12).contains(&month) || !(1..=31).contains(&day) || !(0..=23).contains(&hour) {
+    if !(1..=12).contains(&month)
+        || !(1..=31).contains(&day)
+        || !(0..=23).contains(&hour)
+        || !(0..=59).contains(&minute)
+        || !(0..=60).contains(&second)
+    {
         return Err("time".into());
     }
     let days = days_from_civil(year, month, day);
@@ -407,6 +446,27 @@ mod tests {
             weather_age("2026-10-21T00:00:00Z", "2026-10-21T00:30:00Z", 3600).unwrap();
         assert_eq!(fresh, 1800);
         assert!(!not_stale);
+    }
+
+    #[test]
+    fn weather_age_accepts_store_now_iso_fractional_seconds() {
+        let now = crate::store::now_iso();
+        let (age, stale) = weather_age(&now, &now, 3600).unwrap();
+        assert_eq!(age, 0);
+        assert!(!stale);
+        let (age, stale) =
+            weather_age("2026-10-21T00:00:00.123Z", "2026-10-21T02:00:00.987Z", 3600).unwrap();
+        assert_eq!(age, 7200);
+        assert!(stale);
+        assert!(parse_utc("2026-10-21T00:00:00.Z").is_err());
+        assert!(parse_utc("2026-10-21T00:00:00.abcZ").is_err());
+    }
+
+    #[test]
+    fn coordinates_sent_to_open_meteo_are_rounded_to_three_decimals() {
+        assert_eq!(format_coord(59.329381), "59.329");
+        assert_eq!(format_coord(18.068599), "18.069");
+        assert_eq!(format_coord(18.0), "18");
     }
 
     #[test]

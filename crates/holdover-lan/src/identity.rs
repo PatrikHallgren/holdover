@@ -152,6 +152,12 @@ pub fn make_offer(identity: &Identity, port: u16, hosts: Vec<String>, now: u64) 
     }
 }
 
+const MAX_OFFER_HOSTS: usize = 8;
+const MAX_OFFER_NAME_BYTES: usize = 128;
+const MAX_QR_IMAGE_BYTES: usize = 10 * 1024 * 1024;
+const MAX_QR_DIMENSION: u32 = 4096;
+const MAX_QR_ALLOC_BYTES: u64 = 64 * 1024 * 1024;
+
 pub fn parse_offer(text: &str) -> Result<Offer, LanError> {
     let text = text.trim();
     let query = text
@@ -185,7 +191,15 @@ pub fn parse_offer(text: &str) -> Result<Offer, LanError> {
                         .collect(),
                 )
             }
-            "n" => name = url_decode(value),
+            "n" => {
+                if value.len() > MAX_OFFER_NAME_BYTES * 3 {
+                    return Err(LanError::new("pair-invalid"));
+                }
+                name = url_decode(value);
+                if name.len() > MAX_OFFER_NAME_BYTES {
+                    return Err(LanError::new("pair-invalid"));
+                }
+            }
             _ => return Err(LanError::new("pair-invalid")),
         }
     }
@@ -203,7 +217,7 @@ pub fn parse_offer(text: &str) -> Result<Offer, LanError> {
         return Err(LanError::new("pair-invalid"));
     }
     let hosts = hosts
-        .filter(|items: &Vec<String>| !items.is_empty())
+        .filter(|items: &Vec<String>| !items.is_empty() && items.len() <= MAX_OFFER_HOSTS)
         .ok_or_else(|| LanError::new("pair-invalid"))?;
     Ok(Offer {
         schema,
@@ -266,7 +280,18 @@ fn svg_element(image: &str) -> Result<String, LanError> {
 }
 
 pub fn decode_qr_image(bytes: &[u8]) -> Result<String, LanError> {
-    let image = image::load_from_memory(bytes).map_err(|_| LanError::new("pair-invalid"))?;
+    if bytes.len() > MAX_QR_IMAGE_BYTES {
+        return Err(LanError::new("pair-invalid"));
+    }
+    let mut reader = image::ImageReader::new(std::io::Cursor::new(bytes))
+        .with_guessed_format()
+        .map_err(|_| LanError::new("pair-invalid"))?;
+    let mut limits = image::Limits::default();
+    limits.max_image_width = Some(MAX_QR_DIMENSION);
+    limits.max_image_height = Some(MAX_QR_DIMENSION);
+    limits.max_alloc = Some(MAX_QR_ALLOC_BYTES);
+    reader.limits(limits);
+    let image = reader.decode().map_err(|_| LanError::new("pair-invalid"))?;
     let gray = image.to_luma8();
     let mut prepared = rqrr::PreparedImage::prepare(gray);
     let grids = prepared.detect_grids();
@@ -507,5 +532,33 @@ mod tests {
             expected,
             "photo does not match the pairing payload"
         );
+    }
+
+    #[test]
+    fn parse_offer_caps_hosts_and_name_length() {
+        let identity = new_identity("desk", "Bench").unwrap();
+        let (_wait, mut offer) =
+            PairWait::start(identity, vec!["127.0.0.1".into()], 1_700_000_000).unwrap();
+        offer.hosts = (1..=9).map(|i| format!("100.64.0.{i}")).collect();
+        assert_eq!(
+            super::parse_offer(&offer.url()).unwrap_err().code,
+            "pair-invalid"
+        );
+        offer.hosts = (1..=8).map(|i| format!("100.64.0.{i}")).collect();
+        assert!(super::parse_offer(&offer.url()).is_ok());
+
+        offer.name = "a".repeat(129);
+        assert_eq!(
+            super::parse_offer(&offer.url()).unwrap_err().code,
+            "pair-invalid"
+        );
+        offer.name = "a".repeat(128);
+        assert!(super::parse_offer(&offer.url()).is_ok());
+    }
+
+    #[test]
+    fn decode_qr_image_rejects_oversized_input() {
+        let huge = vec![0u8; super::MAX_QR_IMAGE_BYTES + 1];
+        assert_eq!(decode_qr_image(&huge).unwrap_err().code, "pair-invalid");
     }
 }

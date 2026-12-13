@@ -10,3 +10,4 @@ description = "Omarchy 4 theme-template adapter for Holdover"
 publish = false
 
 [dependencies]
+serde_json.workspace = true

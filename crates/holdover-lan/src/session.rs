@@ -1,8 +1,8 @@
 //! Pairing and one sync at a time. The database is not touched until both
 //! sides agree to commit.
 
-use std::collections::BTreeMap;
-use std::io::ErrorKind;
+use std::collections::{BTreeMap, BTreeSet};
+use std::io::{ErrorKind, Read, Write};
 use std::net::{IpAddr, Shutdown, SocketAddr, TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
@@ -16,17 +16,26 @@ use holdover_core::{
 };
 use serde_json::{json, Map, Value};
 
-use crate::discover::bind_listener;
+use crate::discover::{bind_listener, bind_tailscale_listener};
 use crate::identity::{make_offer, pin_from_hex, Identity, Offer};
 use crate::tls::{
-    accept_tls, connect_tls, ct_eq, hex_encode, peer_spki_of, read_json, server_config, sha256_hex,
-    token_hash, write_json, ClientStream, LanError, ServerStream,
+    accept_tls, connect_tls, ct_eq, hex_encode, peer_spki_of, read_json, read_json_limit,
+    server_config, sha256_hex, token_hash, write_json, ClientStream, LanError, ServerStream,
 };
 
 pub const PREVIEW_WAIT: Duration = Duration::from_secs(600);
 
 /// How long a sync may take to reach a preview or a visible error.
 pub const SYNC_HANDSHAKE: Duration = Duration::from_secs(12);
+
+/// Maximum size of the initial unauthenticated hello frame.
+const PRE_AUTH_MAX_FRAME: usize = 16 * 1024;
+
+/// Maximum raw size of a single synced attachment (matches bundle MAX_ENTRY).
+const MAX_BLOB_BYTES: usize = 32 * 1024 * 1024;
+
+/// Raw bytes per blob chunk frame (4 MiB raw -> ~5.3 MiB base64, well under MAX_FRAME).
+const BLOB_CHUNK_BYTES: usize = 4 * 1024 * 1024;
 
 pub trait Catalog {
     fn schema(&self) -> i64 {
@@ -153,7 +162,7 @@ impl PairWait {
             }
         })?;
         let peer = peer_spki_of(tls.conn.peer_certificates())?;
-        let hello = read_json(&mut tls)?;
+        let hello = read_json_limit(&mut tls, PRE_AUTH_MAX_FRAME)?;
         if hello.get("t").and_then(Value::as_str) != Some("pair-hello") {
             write_json(
                 &mut tls,
@@ -195,7 +204,7 @@ impl PairWait {
             .and_then(Value::as_str)
             .unwrap_or("")
             .to_string();
-        if device_id.is_empty() {
+        if device_id.is_empty() || name.trim().is_empty() {
             refuse(&mut tls, "pair-invalid")?;
             return Err(LanError::new("pair-invalid"));
         }
@@ -269,6 +278,7 @@ impl Pending {
     }
 
     pub fn reject(mut self) -> Result<(), LanError> {
+        self.consumed.store(true, Ordering::SeqCst);
         write_json(&mut self.stream, &json!({"t": "pair-denied"}))?;
         Ok(())
     }
@@ -577,6 +587,21 @@ impl SyncListener {
         })
     }
 
+    pub fn bind_tailscale_on(
+        identity: Identity,
+        pins: Vec<[u8; 32]>,
+        preferred_port: u16,
+    ) -> Result<Self, LanError> {
+        let (listener, port) = bind_tailscale_listener(preferred_port)?;
+        let config = server_config(&identity)?;
+        let door = Arc::new(ListenerDoor::new(identity, config, pins));
+        Ok(Self {
+            listener,
+            door,
+            port,
+        })
+    }
+
     pub fn share(&self) -> Arc<ListenerDoor> {
         self.door.clone()
     }
@@ -680,7 +705,7 @@ impl AcceptedSync {
             Ok(peer) => peer,
             Err(_) => return Err(LanError::new("tls")),
         };
-        let hello = read_json(&mut tls)?;
+        let hello = read_json_limit(&mut tls, PRE_AUTH_MAX_FRAME)?;
         let kind = hello.get("t").and_then(Value::as_str);
         if kind == Some("pair-hello") {
             return finish_accepted_pair(
@@ -859,7 +884,7 @@ fn finish_accepted_pair(
         .and_then(Value::as_str)
         .unwrap_or("")
         .to_string();
-    if device_id.is_empty() {
+    if device_id.is_empty() || name.trim().is_empty() {
         gate.busy.store(false, Ordering::SeqCst);
         refuse(&mut tls, "pair-invalid")?;
         return Err(LanError::new("pair-invalid"));
@@ -1044,8 +1069,13 @@ pub fn open_sync_many<C: Catalog>(
         match outcome {
             Ok((address, stream)) => {
                 pending.retain(|item| *item != address);
-                let _ = stream.set_read_timeout(Some(timeout));
-                let _ = stream.set_write_timeout(Some(timeout));
+                let left = deadline.saturating_duration_since(Instant::now());
+                if left.is_zero() {
+                    tried.push((address, "timeout".to_string()));
+                    break;
+                }
+                let _ = stream.set_read_timeout(Some(left));
+                let _ = stream.set_write_timeout(Some(left));
                 match open_sync_connected(
                     catalog,
                     identity,
@@ -1186,39 +1216,140 @@ fn open_sync_connected<C: Catalog>(
     })
 }
 
+fn committed_blobs(commit: &LanCommit) -> BTreeSet<String> {
+    let records: Vec<SyncRecord> = commit.writes.iter().map(|row| row.record.clone()).collect();
+    referenced_blobs(&records).into_iter().collect()
+}
+
+fn parse_asked_hashes(
+    message: &Value,
+    allowed: &BTreeSet<String>,
+) -> Result<Vec<String>, LanError> {
+    if message.get("t").and_then(Value::as_str) != Some("need") {
+        return Err(LanError::new("disconnected"));
+    }
+    let Some(items) = message.get("hashes").and_then(Value::as_array) else {
+        return Err(LanError::new("blob"));
+    };
+    let mut seen = BTreeSet::new();
+    let mut out = Vec::new();
+    for item in items {
+        let Some(hash) = item.as_str() else {
+            return Err(LanError::new("blob"));
+        };
+        if !allowed.contains(hash) {
+            return Err(LanError::new("blob"));
+        }
+        if seen.insert(hash.to_string()) {
+            out.push(hash.to_string());
+        }
+    }
+    Ok(out)
+}
+
+fn send_blobs<C: Catalog, W: Write>(
+    stream: &mut W,
+    catalog: &C,
+    asked: &[String],
+) -> Result<(), LanError> {
+    for hash in asked {
+        let bytes = match catalog.blob(hash)? {
+            Some(bytes)
+                if bytes.len() <= MAX_BLOB_BYTES
+                    && sha256_hex(&bytes) == *hash
+                    && attachment_ok(&bytes) =>
+            {
+                bytes
+            }
+            _ => {
+                let _ = write_json(stream, &json!({"t": "failed", "code": "blob"}));
+                return Err(LanError::new("blob"));
+            }
+        };
+        let total_chunks = bytes.len().div_ceil(BLOB_CHUNK_BYTES).max(1);
+        for (idx, chunk) in bytes.chunks(BLOB_CHUNK_BYTES).enumerate() {
+            let is_final = idx + 1 == total_chunks;
+            write_json(
+                stream,
+                &json!({
+                    "t": "blob-chunk",
+                    "hash": hash,
+                    "b64": base64::Engine::encode(&base64::engine::general_purpose::STANDARD, chunk),
+                    "final": is_final,
+                }),
+            )?;
+        }
+    }
+    write_json(stream, &json!({"t": "blobs-done"}))
+}
+
+fn recv_blobs<R: Read>(
+    stream: &mut R,
+    need: &[String],
+) -> Result<Vec<(String, Vec<u8>)>, LanError> {
+    let expected: BTreeSet<String> = need.iter().cloned().collect();
+    let mut partial: BTreeMap<String, Vec<u8>> = BTreeMap::new();
+    let mut completed: BTreeSet<String> = BTreeSet::new();
+    let mut out: Vec<(String, Vec<u8>)> = Vec::with_capacity(expected.len());
+    loop {
+        let msg = read_json(stream)?;
+        match msg.get("t").and_then(Value::as_str) {
+            Some("failed") => {
+                return Err(LanError::new(
+                    msg.get("code").and_then(Value::as_str).unwrap_or("blob"),
+                ));
+            }
+            Some("blobs-done") => break,
+            Some("blob-chunk") => {
+                let hash = msg.get("hash").and_then(Value::as_str).unwrap_or("");
+                let b64 = msg.get("b64").and_then(Value::as_str).unwrap_or("");
+                let is_final = msg.get("final").and_then(Value::as_bool).unwrap_or(false);
+                if !expected.contains(hash) || completed.contains(hash) {
+                    return Err(LanError::new("blob"));
+                }
+                let chunk = base64::Engine::decode(&base64::engine::general_purpose::STANDARD, b64)
+                    .map_err(|_| LanError::new("blob"))?;
+                let buf = partial.entry(hash.to_string()).or_default();
+                if buf.len().saturating_add(chunk.len()) > MAX_BLOB_BYTES {
+                    return Err(LanError::new("blob"));
+                }
+                buf.extend_from_slice(&chunk);
+                if is_final {
+                    let bytes = partial.remove(hash).unwrap_or_default();
+                    if sha256_hex(&bytes) != hash || !attachment_ok(&bytes) {
+                        return Err(LanError::new("blob"));
+                    }
+                    completed.insert(hash.to_string());
+                    out.push((hash.to_string(), bytes));
+                }
+            }
+            _ => return Err(LanError::new("disconnected")),
+        }
+    }
+    if !partial.is_empty() || completed.len() != expected.len() {
+        return Err(LanError::new("blob"));
+    }
+    Ok(out)
+}
+
 fn exchange_blobs<C: Catalog>(
     stream: &mut ServerStream,
     catalog: &C,
     commit: &LanCommit,
 ) -> Result<Vec<(String, Vec<u8>)>, LanError> {
+    let allowed = committed_blobs(commit);
     let need = missing(catalog, commit)?;
     write_json(stream, &json!({"t": "need", "hashes": need}))?;
-    let incoming = read_json(stream)?;
-    let got = blobs_from_message(&incoming)?;
+    let got = recv_blobs(stream, &need)?;
     let ask = read_json(stream)?;
-    let asked = ask
-        .get("hashes")
-        .and_then(Value::as_array)
-        .map(|items| {
-            items
-                .iter()
-                .filter_map(|item| item.as_str().map(str::to_string))
-                .collect::<Vec<_>>()
-        })
-        .unwrap_or_default();
-    let mut send = Vec::new();
-    for hash in asked {
-        match catalog.blob(&hash)? {
-            Some(bytes) if sha256_hex(&bytes) == hash && attachment_ok(&bytes) => {
-                send.push((hash, bytes))
-            }
-            _ => {
-                write_json(stream, &json!({"t": "failed", "code": "blob"}))?;
-                return Err(LanError::new("blob"));
-            }
+    let asked = match parse_asked_hashes(&ask, &allowed) {
+        Ok(asked) => asked,
+        Err(err) => {
+            let _ = write_json(stream, &json!({"t": "failed", "code": "blob"}));
+            return Err(err);
         }
-    }
-    write_json(stream, &blob_message(&send))?;
+    };
+    send_blobs(stream, catalog, &asked)?;
     Ok(got)
 }
 
@@ -1228,39 +1359,18 @@ fn finish_blobs<C: Catalog>(
     commit: &LanCommit,
     first: &Value,
 ) -> Result<Vec<(String, Vec<u8>)>, LanError> {
-    if first.get("t").and_then(Value::as_str) != Some("need") {
-        return Err(LanError::new("disconnected"));
-    }
-    let asked = first
-        .get("hashes")
-        .and_then(Value::as_array)
-        .cloned()
-        .unwrap_or_default();
-    let mut send = Vec::new();
-    for hash in asked.iter().filter_map(Value::as_str) {
-        match catalog.blob(hash)? {
-            Some(bytes) if sha256_hex(&bytes) == hash && attachment_ok(&bytes) => {
-                send.push((hash.to_string(), bytes));
-            }
-            _ => {
-                let _ = write_json(stream, &json!({"t": "failed", "code": "blob"}));
-                return Err(LanError::new("blob"));
-            }
+    let allowed = committed_blobs(commit);
+    let asked = match parse_asked_hashes(first, &allowed) {
+        Ok(asked) => asked,
+        Err(err) => {
+            let _ = write_json(stream, &json!({"t": "failed", "code": "blob"}));
+            return Err(err);
         }
-    }
-    write_json(stream, &blob_message(&send))?;
+    };
+    send_blobs(stream, catalog, &asked)?;
     let need = missing(catalog, commit)?;
     write_json(stream, &json!({"t": "need", "hashes": need}))?;
-    let incoming = read_json(stream)?;
-    if incoming.get("t").and_then(Value::as_str) == Some("failed") {
-        return Err(LanError::new(
-            incoming
-                .get("code")
-                .and_then(Value::as_str)
-                .unwrap_or("blob"),
-        ));
-    }
-    blobs_from_message(&incoming)
+    recv_blobs(stream, &need)
 }
 
 fn missing<C: Catalog>(catalog: &C, commit: &LanCommit) -> Result<Vec<String>, LanError> {
@@ -1273,42 +1383,6 @@ fn missing<C: Catalog>(catalog: &C, commit: &LanCommit) -> Result<Vec<String>, L
         }
     }
     Ok(need)
-}
-
-fn blob_message(items: &[(String, Vec<u8>)]) -> Value {
-    let blobs: Vec<Value> = items
-        .iter()
-        .map(|(hash, bytes)| {
-            json!({
-                "hash": hash,
-                "b64": base64::Engine::encode(&base64::engine::general_purpose::STANDARD, bytes),
-            })
-        })
-        .collect();
-    json!({"t": "blobs", "items": blobs})
-}
-
-fn blobs_from_message(value: &Value) -> Result<Vec<(String, Vec<u8>)>, LanError> {
-    if value.get("t").and_then(Value::as_str) != Some("blobs") {
-        return Err(LanError::new("disconnected"));
-    }
-    let mut out = Vec::new();
-    for item in value
-        .get("items")
-        .and_then(Value::as_array)
-        .into_iter()
-        .flatten()
-    {
-        let hash = item.get("hash").and_then(Value::as_str).unwrap_or("");
-        let b64 = item.get("b64").and_then(Value::as_str).unwrap_or("");
-        let bytes = base64::Engine::decode(&base64::engine::general_purpose::STANDARD, b64)
-            .map_err(|_| LanError::new("blob"))?;
-        if sha256_hex(&bytes) != hash || !attachment_ok(&bytes) {
-            return Err(LanError::new("blob"));
-        }
-        out.push((hash.to_string(), bytes));
-    }
-    Ok(out)
 }
 
 fn attachment_ok(bytes: &[u8]) -> bool {
@@ -1669,5 +1743,33 @@ mod tests {
         assert_eq!(addr.port(), 9);
         assert_eq!(socket_for("127.0.0.1", 443).unwrap().port(), 443);
         assert!(socket_for("not a host", 1).is_none());
+    }
+
+    #[test]
+    fn parse_asked_hashes_rejects_unreferenced_and_deduplicates() {
+        use std::collections::BTreeSet;
+        let allowed = BTreeSet::from(["aaa".to_string(), "bbb".to_string()]);
+        let msg = serde_json::json!({"t": "need", "hashes": ["aaa", "aaa", "bbb"]});
+        let parsed = super::parse_asked_hashes(&msg, &allowed).unwrap();
+        assert_eq!(parsed, vec!["aaa", "bbb"]);
+
+        let bad = serde_json::json!({"t": "need", "hashes": ["aaa", "unreferenced"]});
+        assert_eq!(
+            super::parse_asked_hashes(&bad, &allowed).unwrap_err().code,
+            "blob"
+        );
+    }
+
+    #[test]
+    fn recv_blobs_rejects_missing_or_unrequested_blobs() {
+        use std::io::Cursor;
+        let mut wire = Vec::new();
+        super::write_json(&mut wire, &serde_json::json!({"t": "blobs-done"})).unwrap();
+        let err =
+            super::recv_blobs(&mut Cursor::new(&wire), &["missing-hash".to_string()]).unwrap_err();
+        assert_eq!(err.code, "blob");
+
+        let ok = super::recv_blobs(&mut Cursor::new(&wire), &[]).unwrap();
+        assert!(ok.is_empty());
     }
 }

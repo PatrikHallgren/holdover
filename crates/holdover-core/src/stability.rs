@@ -23,6 +23,17 @@ pub fn miller_sg(
     length_in: f64,
     twist_in_per_turn: f64,
 ) -> f64 {
+    if !(weight_grains.is_finite()
+        && weight_grains > 0.0
+        && diameter_in.is_finite()
+        && diameter_in > 0.0
+        && length_in.is_finite()
+        && length_in > 0.0
+        && twist_in_per_turn.is_finite()
+        && twist_in_per_turn != 0.0)
+    {
+        return 0.0;
+    }
     let t = twist_in_per_turn.abs() / diameter_in;
     let l = length_in / diameter_in;
     30.0 * weight_grains / (t * t * diameter_in.powi(3) * l * (1.0 + l * l))
@@ -34,6 +45,16 @@ pub fn miller_sg_corrected(
     temperature_f: f64,
     pressure_inhg: f64,
 ) -> f64 {
+    if !(sg.is_finite()
+        && velocity_fps.is_finite()
+        && velocity_fps > 0.0
+        && temperature_f.is_finite()
+        && temperature_f + 460.0 > 0.0
+        && pressure_inhg.is_finite()
+        && pressure_inhg > 0.0)
+    {
+        return 0.0;
+    }
     sg * (velocity_fps / 2800.0).powf(1.0 / 3.0)
         * ((temperature_f + 460.0) / 519.0)
         * (29.92 / pressure_inhg)
@@ -41,7 +62,7 @@ pub fn miller_sg_corrected(
 
 /// Lateral spin drift in metres. Positive is to the right for right-hand twist.
 pub fn spin_drift_m(sg_corrected: f64, tof_s: f64, right_hand: bool) -> f64 {
-    if tof_s <= 0.0 {
+    if !(sg_corrected.is_finite() && tof_s.is_finite() && tof_s > 0.0) {
         return 0.0;
     }
     let inches = 1.25 * (sg_corrected + 1.2) * tof_s.powf(1.83);

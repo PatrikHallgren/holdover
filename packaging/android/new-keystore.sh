@@ -35,12 +35,12 @@ if [ -z "$pass" ]; then
   exit 1
 fi
 
-keytool -genkeypair -v \
+HOLDOVER_STOREPASS="$pass" keytool -genkeypair -v \
   -keystore "$dest" \
   -storetype PKCS12 \
   -alias "$alias_name" \
   -keyalg RSA -keysize 4096 -validity 10000 \
-  -storepass "$pass" -keypass "$pass" \
+  -storepass:env HOLDOVER_STOREPASS -keypass:env HOLDOVER_STOREPASS \
   -dname "CN=Patrik Hallgren, O=Holdover, C=SE"
 
 cat >"$props" <<EOF

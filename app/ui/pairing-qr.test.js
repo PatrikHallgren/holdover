@@ -104,62 +104,68 @@ function page(rail, main, large) {
   </style></head><body class="${large ? "large-text" : ""}"><div class="ho"><div class="ho-shell"><div class="ho-body with-list"><aside class="ho-rail" id="inputs">${rail}</aside><main class="ho-main" id="main">${main}</main></div></div></div>
   <script type="application/json" id="probe">{}</script>
   <script>
-    const svg = document.querySelector("main .ho-qr svg");
-    const railSvg = document.querySelector(".ho-rail svg");
-    const pair = document.querySelector(".ho-pair");
-    const rail = document.querySelector(".ho-rail");
-    const text = document.getElementById("lan-offer-text");
-    const alert = document.querySelector("main [role=alert]");
-    const expiry = document.getElementById("lan-expiry");
-    const pad = document.querySelector(".ho-qr");
-    let sample = null;
-    if (svg) {
-      const w = Number(svg.getAttribute("width"));
-      const h = Number(svg.getAttribute("height"));
-      const canvas = document.createElement("canvas");
-      canvas.width = w;
-      canvas.height = h;
-      const ctx = canvas.getContext("2d");
-      ctx.imageSmoothingEnabled = false;
-      ctx.fillStyle = "#ffffff";
-      ctx.fillRect(0, 0, w, h);
-      const path = svg.querySelector("path");
-      ctx.fillStyle = path.getAttribute("fill") || "#000000";
-      ctx.fill(new Path2D(path.getAttribute("d")));
-      const corner = ctx.getImageData(1, 1, 1, 1).data;
-      const modulePixel = ctx.getImageData(30, 30, 1, 1).data;
-      const box = svg.getBoundingClientRect();
-      sample = {
-        corner: [corner[0], corner[1], corner[2]],
-        module: [modulePixel[0], modulePixel[1], modulePixel[2]],
-        fill: path.getAttribute("fill"),
-        bg: svg.querySelector("rect").getAttribute("fill"),
-        width: box.width,
-        height: box.height,
-        x: box.x,
-        y: box.y
-      };
-    }
-    const railBox = rail.getBoundingClientRect();
-    const pairBox = pair ? pair.getBoundingClientRect() : null;
-    const textBox = text ? text.getBoundingClientRect() : null;
-    const alertBox = alert ? alert.getBoundingClientRect() : null;
-    document.getElementById("probe").textContent = JSON.stringify({
-      innerWidth: window.innerWidth,
-      innerHeight: window.innerHeight,
-      dpr: window.devicePixelRatio,
-      railSvg: !!railSvg,
-      mainHasSvg: !!document.querySelector("main svg"),
-      sample,
-      pad: pad ? getComputedStyle(pad).backgroundColor : "",
-      rail: { x: railBox.x, y: railBox.y, w: railBox.width, h: railBox.height },
-      pair: pairBox && { x: pairBox.x, y: pairBox.y, w: pairBox.width, h: pairBox.height },
-      text: textBox && { x: textBox.x, y: textBox.y, w: textBox.width, h: textBox.height },
-      textValue: text ? text.value : "",
-      alert: alertBox && { x: alertBox.x, y: alertBox.y, w: alertBox.width, h: alertBox.height, text: alert.textContent },
-      expiry: expiry ? expiry.textContent : "",
-      railText: rail.textContent
-    });
+    (async () => {
+      const img = document.querySelector("main .ho-qr img.pair-qr-img");
+      const railSvg = document.querySelector(".ho-rail svg, .ho-rail .pair-qr-img");
+      const pair = document.querySelector(".ho-pair");
+      const rail = document.querySelector(".ho-rail");
+      const text = document.getElementById("lan-offer-text");
+      const alert = document.querySelector("main [role=alert]");
+      const expiry = document.getElementById("lan-expiry");
+      const pad = document.querySelector(".ho-qr");
+      let sample = null;
+      if (img) {
+        if (!img.complete) {
+          await new Promise((resolve) => {
+            img.addEventListener("load", resolve, { once: true });
+            img.addEventListener("error", resolve, { once: true });
+          });
+        }
+        const w = img.naturalWidth || 220;
+        const h = img.naturalHeight || 220;
+        const canvas = document.createElement("canvas");
+        canvas.width = w;
+        canvas.height = h;
+        const ctx = canvas.getContext("2d");
+        ctx.imageSmoothingEnabled = false;
+        ctx.fillStyle = "#ffffff";
+        ctx.fillRect(0, 0, w, h);
+        ctx.drawImage(img, 0, 0, w, h);
+        const corner = ctx.getImageData(1, 1, 1, 1).data;
+        const modulePixel = ctx.getImageData(30, 30, 1, 1).data;
+        const box = img.getBoundingClientRect();
+        sample = {
+          corner: [corner[0], corner[1], corner[2]],
+          module: [modulePixel[0], modulePixel[1], modulePixel[2]],
+          srcPrefix: img.getAttribute("src").slice(0, 33),
+          width: box.width,
+          height: box.height,
+          x: box.x,
+          y: box.y
+        };
+      }
+      const railBox = rail.getBoundingClientRect();
+      const pairBox = pair ? pair.getBoundingClientRect() : null;
+      const textBox = text ? text.getBoundingClientRect() : null;
+      const alertBox = alert ? alert.getBoundingClientRect() : null;
+      document.getElementById("probe").textContent = JSON.stringify({
+        innerWidth: window.innerWidth,
+        innerHeight: window.innerHeight,
+        dpr: window.devicePixelRatio,
+        railSvg: !!railSvg,
+        mainHasImg: !!img,
+        mainHasRawSvg: !!document.querySelector("main svg"),
+        sample,
+        pad: pad ? getComputedStyle(pad).backgroundColor : "",
+        rail: { x: railBox.x, y: railBox.y, w: railBox.width, h: railBox.height },
+        pair: pairBox && { x: pairBox.x, y: pairBox.y, w: pairBox.width, h: pairBox.height },
+        text: textBox && { x: textBox.x, y: textBox.y, w: textBox.width, h: textBox.height },
+        textValue: text ? text.value : "",
+        alert: alertBox && { x: alertBox.x, y: alertBox.y, w: alertBox.width, h: alertBox.height, text: alert.textContent },
+        expiry: expiry ? expiry.textContent : "",
+        railText: rail.textContent
+      });
+    })();
   </script></body></html>`;
 }
 
@@ -235,7 +241,7 @@ test("an xml-prefixed picture is drawn in the main pane, with text and expiry", 
   assert.match(app, /phoneOn \? lanMain\(\)/);
   assert.match(app, /lanPairCard\(lan \|\| \{\}, lanNow\(\)\)/);
   assert.doesNotMatch(app, /startsWith\("<svg"\)/);
-  assert.match(css, /\.ho-qr svg \{[^}]*width:\s*100%/);
+  assert.match(css, /\.ho-qr svg,\s*\.ho-qr \.pair-qr-img \{[^}]*width:\s*100%/);
   assert.doesNotMatch(css, /\.ho-qr svg \{[^}]*width:\s*220px/);
   assert.match(css, /\.ho-list \[aria-selected="true"\] \.ho-badge[^{]*\{[^}]*color:\s*var\(--text\)/);
   assert.match(css, /ho-pair \{[^}]*order:\s*-4/);
@@ -245,7 +251,8 @@ test("an xml-prefixed picture is drawn in the main pane, with text and expiry", 
   assert.equal(api.pairingSvg('<?xml version="1.0"?><svg xmlns="http://www.w3.org/2000/svg"><script>alert(1)</script></svg>'), "");
   const card = api.lanPairCard(view(), NOW);
   assert.match(card, /<section class="ho-pair"/);
-  assert.match(card, /<svg /);
+  assert.match(card, /<img class="pair-qr-img" src="data:image\/svg\+xml;charset=utf-8,/);
+  assert.doesNotMatch(card, /<svg/i);
   assert.doesNotMatch(card, /<\?xml/);
   assert.match(card, /id="lan-expiry"/);
   assert.match(card, /2 minutes/);
@@ -254,31 +261,35 @@ test("an xml-prefixed picture is drawn in the main pane, with text and expiry", 
   assert.doesNotMatch(api.lanExpiryLine(NOW + 30, NOW), /1 minutes/);
   const rail = api.lanRail();
   assert.doesNotMatch(rail, /<svg/);
+  assert.doesNotMatch(rail, /pair-qr-img/);
   assert.doesNotMatch(rail, /holdover:\/\/pair/);
   assert.match(rail, /main area/);
 
   const evil = api.lanPairCard(view({ offer_svg: '<?xml version="1.0"?><svg xmlns="http://www.w3.org/2000/svg"><script>alert(1)</script></svg>' }), NOW);
   assert.doesNotMatch(evil, /<script/i);
   assert.doesNotMatch(evil, /<svg/i);
+  assert.doesNotMatch(evil, /pair-qr-img/);
   assert.match(evil, /could not be drawn/);
   assert.match(evil, /id="lan-offer-text"/);
 
   const expired = api.lanPairCard(view({ code: "pair-expired", expires: NOW - 5 }), NOW);
   assert.doesNotMatch(expired, /<svg/);
+  assert.doesNotMatch(expired, /pair-qr-img/);
   assert.doesNotMatch(expired, /lan-offer-text/);
   assert.match(expired, /expired/);
 
   const stale = api.lanPairCard(view({ expires: NOW - 1 }), NOW);
   assert.doesNotMatch(stale, /<svg/);
+  assert.doesNotMatch(stale, /pair-qr-img/);
 
   const refused = api.lanPairCard(view({ code: "pair-pin" }), NOW);
-  assert.match(refused, /<svg /);
+  assert.match(refused, /<img class="pair-qr-img"/);
   assert.match(refused, /not the one in the code/);
 
   const live = view({ expires: Math.floor(Date.now() / 1000) + 600 });
   const main = load(stateFor(live)).lanMain();
   assert.match(main, /<section class="ho-pair"/);
-  assert.match(main, /<svg /);
+  assert.match(main, /<img class="pair-qr-img"/);
   assert.doesNotMatch(main, /<\?xml/);
 });
 
@@ -287,11 +298,11 @@ test("the picture stays large on a desktop, a scaled desktop, and a narrow windo
   const html = page(api.lanRail(), api.lanPairCard(view(), NOW), false);
   const desktop = await render(html, { width: 1280, height: 800, scale: 1, shot: "/tmp/holdover-pair-desktop.png" });
   assert.equal(desktop.railSvg, false);
-  assert.equal(desktop.mainHasSvg, true);
+  assert.equal(desktop.mainHasImg, true);
+  assert.equal(desktop.mainHasRawSvg, false);
   assert.equal(desktop.alert, null);
   assert.equal(desktop.textValue, TEXT);
-  assert.equal(desktop.sample.fill, "#000");
-  assert.equal(desktop.sample.bg, "#fff");
+  assert.equal(desktop.sample.srcPrefix, "data:image/svg+xml;charset=utf-8,");
   assert.equal(desktop.pad, "rgb(255, 255, 255)");
   assert.ok(desktop.sample.corner[0] >= 250 && desktop.sample.module[0] <= 5, JSON.stringify(desktop.sample));
   assert.ok(desktop.sample.width >= 400, JSON.stringify({ sample: desktop.sample, inner: desktop.innerWidth, rail: desktop.rail }));
@@ -313,7 +324,8 @@ test("the picture stays large on a desktop, a scaled desktop, and a narrow windo
 
   const narrow = await render(html, { width: 390, height: 844, scale: 2, shot: "/tmp/holdover-pair-narrow.png" });
   assert.equal(narrow.railSvg, false);
-  assert.equal(narrow.mainHasSvg, true);
+  assert.equal(narrow.mainHasImg, true);
+  assert.equal(narrow.mainHasRawSvg, false);
   assert.equal(narrow.textValue, TEXT);
   assert.ok(narrow.sample.width >= 240, JSON.stringify({ sample: narrow.sample, inner: narrow.innerWidth, pair: narrow.pair }));
   assert.ok(Math.abs(narrow.sample.width - narrow.sample.height) < 3);
@@ -324,7 +336,7 @@ test("the picture stays large on a desktop, a scaled desktop, and a narrow windo
 
   const expiredApi = load(stateFor(view({ code: "pair-expired", expires: NOW - 5 })));
   const expired = await render(page(expiredApi.lanRail(), expiredApi.lanPairCard(view({ code: "pair-expired", expires: NOW - 5 }), NOW), false), { width: 1280, height: 800, scale: 1 });
-  assert.equal(expired.mainHasSvg, false);
+  assert.equal(expired.mainHasImg, false);
   assert.equal(expired.sample, null);
   assert.match(expired.alert.text, /expired/);
   assert.ok(expired.alert.h >= 8);
@@ -333,7 +345,7 @@ test("the picture stays large on a desktop, a scaled desktop, and a narrow windo
   const bad = view({ offer_svg: "not-a-picture" });
   const badApi = load(stateFor(bad));
   const failed = await render(page(badApi.lanRail(), badApi.lanPairCard(bad, NOW), false), { width: 1280, height: 800, scale: 1 });
-  assert.equal(failed.mainHasSvg, false);
+  assert.equal(failed.mainHasImg, false);
   assert.match(failed.alert.text, /could not be drawn/);
   assert.equal(failed.textValue, TEXT);
   assert.ok(failed.alert.x > failed.rail.x + failed.rail.w - 2);

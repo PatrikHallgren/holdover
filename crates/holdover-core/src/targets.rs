@@ -668,7 +668,7 @@ pub fn apply_target_edit(body: &Value) -> Result<TargetDoc> {
             .get("height_cm")
             .and_then(|v| v.as_f64())
             .ok_or(Error::Invalid("an imported drawing needs a height"))?;
-        if width <= 0.0 || height <= 0.0 {
+        if !(width.is_finite() && width > 0.0 && height.is_finite() && height > 0.0) {
             return Err(Error::Invalid("imported size must be positive"));
         }
         doc.svg = Some(clean);
@@ -739,37 +739,223 @@ pub fn sanitize_svg(input: &str) -> Result<String> {
     if input.len() > 200_000 {
         return Err(Error::Invalid("the drawing is too large"));
     }
-    let lower = input.to_ascii_lowercase();
-    if !lower.contains("<svg") {
-        return Err(Error::Invalid("the drawing must be an SVG"));
-    }
-    const BANNED: &[&str] = &[
-        "<script",
-        "javascript:",
-        "onload",
-        "onerror",
-        "onclick",
-        "onmouse",
-        "<foreignobject",
-        "<image",
-        "<iframe",
-        "<embed",
-        "<object",
-        "<use",
-        "xlink:href",
-        "href=",
-        "url(",
-        "<!entity",
-        "<?xml-stylesheet",
+    const ALLOWED_ELEMENTS: &[&str] = &[
+        "svg", "g", "path", "circle", "ellipse", "rect", "line", "polyline", "polygon", "defs",
+        "title", "desc", "text", "tspan",
     ];
-    for token in BANNED {
-        if lower.contains(token) {
+    const ALLOWED_ATTRS: &[&str] = &[
+        "xmlns",
+        "version",
+        "id",
+        "viewbox",
+        "width",
+        "height",
+        "x",
+        "y",
+        "x1",
+        "y1",
+        "x2",
+        "y2",
+        "cx",
+        "cy",
+        "r",
+        "rx",
+        "ry",
+        "d",
+        "points",
+        "transform",
+        "preserveaspectratio",
+        "fill",
+        "fill-opacity",
+        "fill-rule",
+        "stroke",
+        "stroke-width",
+        "stroke-opacity",
+        "stroke-linecap",
+        "stroke-linejoin",
+        "stroke-dasharray",
+        "stroke-dashoffset",
+        "stroke-miterlimit",
+        "opacity",
+        "color",
+        "display",
+        "visibility",
+        "vector-effect",
+        "shape-rendering",
+        "dx",
+        "dy",
+        "text-anchor",
+        "dominant-baseline",
+        "font-family",
+        "font-size",
+        "font-weight",
+        "font-style",
+        "letter-spacing",
+    ];
+
+    let bytes = input.as_bytes();
+    let mut i = 0usize;
+    let mut saw_svg = false;
+    let mut out = String::with_capacity(input.len());
+
+    while i < bytes.len() {
+        let Some(rel_lt) = input[i..].find('<') else {
+            out.push_str(&input[i..]);
+            break;
+        };
+        out.push_str(&input[i..i + rel_lt]);
+        i += rel_lt;
+
+        // Strip XML comments.
+        if input[i..].starts_with("<!--") {
+            let Some(end) = input[i + 4..].find("-->") else {
+                return Err(Error::Invalid("the drawing has an unclosed comment"));
+            };
+            i = i + 4 + end + 3;
+            continue;
+        }
+        // Reject DOCTYPE, ENTITY, CDATA, etc.
+        if input[i..].starts_with("<!") {
             return Err(Error::Invalid(
                 "the drawing has a script or an external reference",
             ));
         }
+        // Allow stripping plain <?xml ...?> declaration; reject all other processing instructions.
+        if input[i..].starts_with("<?") {
+            let Some(end) = input[i + 2..].find("?>") else {
+                return Err(Error::Invalid("the drawing has an unclosed declaration"));
+            };
+            let pi = input[i + 2..i + 2 + end].trim_start();
+            let is_xml_decl = pi
+                .get(..3)
+                .map(|p| p.eq_ignore_ascii_case("xml"))
+                .unwrap_or(false)
+                && pi
+                    .as_bytes()
+                    .get(3)
+                    .map(|b| b.is_ascii_whitespace())
+                    .unwrap_or(true);
+            if !is_xml_decl {
+                return Err(Error::Invalid(
+                    "the drawing has a script or an external reference",
+                ));
+            }
+            i = i + 2 + end + 2;
+            continue;
+        }
+
+        // Find matching '>' outside quotes.
+        let mut j = i + 1;
+        let mut quote: Option<u8> = None;
+        while j < bytes.len() {
+            let b = bytes[j];
+            match quote {
+                Some(q) => {
+                    if b == q {
+                        quote = None;
+                    }
+                }
+                None => {
+                    if b == b'"' || b == b'\'' {
+                        quote = Some(b);
+                    } else if b == b'>' {
+                        break;
+                    } else if b == b'<' {
+                        return Err(Error::Invalid("the drawing has malformed SVG markup"));
+                    }
+                }
+            }
+            j += 1;
+        }
+        if j >= bytes.len() || quote.is_some() {
+            return Err(Error::Invalid("the drawing has an unclosed SVG tag"));
+        }
+
+        let inner = input[i + 1..j].trim();
+        if inner.is_empty() {
+            return Err(Error::Invalid("the drawing has malformed SVG markup"));
+        }
+
+        if let Some(rest) = inner.strip_prefix('/') {
+            let name = rest.trim().to_ascii_lowercase();
+            if !ALLOWED_ELEMENTS.contains(&name.as_str()) {
+                return Err(Error::Invalid(
+                    "the drawing has a script or an external reference",
+                ));
+            }
+            out.push_str(&input[i..=j]);
+            i = j + 1;
+            continue;
+        }
+
+        let (body, _self_closing) = match inner.strip_suffix('/') {
+            Some(prefix) => (prefix.trim_end(), true),
+            None => (inner, false),
+        };
+        let name_end = body
+            .find(|c: char| c.is_ascii_whitespace())
+            .unwrap_or(body.len());
+        let tag_name = body[..name_end].to_ascii_lowercase();
+        if !ALLOWED_ELEMENTS.contains(&tag_name.as_str()) {
+            return Err(Error::Invalid(
+                "the drawing has a script or an external reference",
+            ));
+        }
+        if tag_name == "svg" {
+            saw_svg = true;
+        }
+
+        // Validate every attribute against the allowlist.
+        let mut rest = body[name_end..].trim_start();
+        while !rest.is_empty() {
+            let eq = rest
+                .find('=')
+                .ok_or(Error::Invalid("the drawing has malformed SVG attributes"))?;
+            let attr_name = rest[..eq].trim().to_ascii_lowercase();
+            if attr_name.is_empty()
+                || attr_name.starts_with("on")
+                || !ALLOWED_ATTRS.contains(&attr_name.as_str())
+            {
+                return Err(Error::Invalid(
+                    "the drawing has a script or an external reference",
+                ));
+            }
+            rest = rest[eq + 1..].trim_start();
+            let q = rest
+                .bytes()
+                .next()
+                .filter(|&b| b == b'"' || b == b'\'')
+                .ok_or(Error::Invalid("the drawing has unquoted SVG attributes"))?;
+            rest = &rest[1..];
+            let end_q = rest
+                .find(q as char)
+                .ok_or(Error::Invalid("the drawing has an unclosed SVG attribute"))?;
+            let val = &rest[..end_q];
+            let compact: String = val
+                .chars()
+                .filter(|c| !c.is_ascii_whitespace() && !c.is_control())
+                .map(|c| c.to_ascii_lowercase())
+                .collect();
+            if compact.contains("javascript:")
+                || compact.contains("vbscript:")
+                || compact.contains("data:")
+                || compact.contains("url(")
+            {
+                return Err(Error::Invalid(
+                    "the drawing has a script or an external reference",
+                ));
+            }
+            rest = rest[end_q + 1..].trim_start();
+        }
+
+        out.push_str(&input[i..=j]);
+        i = j + 1;
     }
-    Ok(input.to_string())
+
+    if !saw_svg {
+        return Err(Error::Invalid("the drawing must be an SVG"));
+    }
+    Ok(out)
 }
 
 pub fn mirror_paths(paths: &[PathDoc]) -> Vec<PathDoc> {
@@ -791,10 +977,12 @@ pub fn bounds_cm(target: &TargetDoc) -> (f64, f64) {
     let mut min_y = f64::MAX;
     let mut max_y = f64::MIN;
     let mut touch = |x: f64, y: f64| {
-        min_x = min_x.min(x);
-        max_x = max_x.max(x);
-        min_y = min_y.min(y);
-        max_y = max_y.max(y);
+        if x.is_finite() && y.is_finite() {
+            min_x = min_x.min(x);
+            max_x = max_x.max(x);
+            min_y = min_y.min(y);
+            max_y = max_y.max(y);
+        }
     };
     for ring in &target.rings {
         let r = ring.diameter_cm / 2.0;
@@ -893,6 +1081,16 @@ mod tests {
     fn svg_import_rejects_scripts_and_keeps_a_plain_drawing() {
         let bad = r#"<svg xmlns="http://www.w3.org/2000/svg"><script>alert(1)</script></svg>"#;
         assert!(sanitize_svg(bad).is_err());
+        let bad_anim =
+            r#"<svg xmlns="http://www.w3.org/2000/svg"><animate onbegin="alert(1)"/></svg>"#;
+        assert!(sanitize_svg(bad_anim).is_err());
+        let bad_handler = r#"<svg xmlns="http://www.w3.org/2000/svg" onfocus="alert(1)"></svg>"#;
+        assert!(sanitize_svg(bad_handler).is_err());
+        let bad_href =
+            r#"<svg xmlns="http://www.w3.org/2000/svg"><a href="javascript:alert(1)">x</a></svg>"#;
+        assert!(sanitize_svg(bad_href).is_err());
+        let bad_data = r#"<svg xmlns="http://www.w3.org/2000/svg"><image xlink:href="data:image/svg+xml,1"/></svg>"#;
+        assert!(sanitize_svg(bad_data).is_err());
         let good = r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 10 10"><circle cx="5" cy="5" r="4"/></svg>"#;
         assert!(sanitize_svg(good).is_ok());
         let edited = apply_target_edit(&json!({

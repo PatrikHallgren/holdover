@@ -129,8 +129,20 @@ function attachSteppers(root, deps) {
         setBounds(field, next, rule);
       }
       flagInvalid(field, false);
-      deps.changed(input);
+      deps.changed(input, { typed: false });
     };
+
+    // Set initial button disabled states based on current value bounds.
+    if (rule.percent) {
+      const parsed = parsePercent(input.value);
+      if (parsed) setBounds(field, parsed.percent, rule);
+    } else if (rule.count) {
+      const parsed = parseCount(input.value);
+      if (parsed != null) setBounds(field, parsed, rule);
+    } else if (!rule.clock) {
+      const parsed = deps.parse(input.value, rule.dim, input.dataset.unit);
+      if (parsed) setBounds(field, parsed.si, rule);
+    }
 
     // Buttons: click = one step, Shift/Ctrl-click = modified step,
     // press-and-hold repeats (400 ms delay, then every 80 ms). Pointer events
@@ -138,14 +150,19 @@ function attachSteppers(root, deps) {
     field.querySelectorAll(".ho-step").forEach((button) => {
       const sign = Number(button.dataset.dir) || 1;
       let delay = 0, timer = 0;
-      const stop = () => { clearTimeout(delay); clearInterval(timer); button.classList.remove("repeating"); };
+      const stop = () => { clearTimeout(delay); clearInterval(timer); delay = 0; timer = 0; button.classList.remove("repeating"); };
       button.addEventListener("pointerdown", (event) => {
+        if (button.disabled) return;
         event.preventDefault();                       // keep focus/caret in the input
         const mods = { shift: event.shiftKey, ctrl: event.ctrlKey };
         apply(sign, mods);
         delay = setTimeout(() => {
+          if (!button.isConnected || button.disabled) { stop(); return; }
           button.classList.add("repeating");
-          timer = setInterval(() => apply(sign, mods), 80);
+          timer = setInterval(() => {
+            if (!button.isConnected || button.disabled) { stop(); return; }
+            apply(sign, mods);
+          }, 80);
         }, 400);
       });
       ["pointerup", "pointerleave", "pointercancel", "blur"].forEach((name) => button.addEventListener(name, stop));
@@ -166,12 +183,12 @@ function attachSteppers(root, deps) {
       }
     });
 
-    // Typed input recomputes on every keystroke; bad text marks the field
-    // invalid but never clears the result (app keeps lastSolve, dims it).
+    // Typed input validates and updates bounds; debounced solve/compare/group
+    // listeners in app.js handle recomputing without double-firing at 0 ms.
     input.addEventListener("input", () => {
       if (rule.clock) {
         flagInvalid(field, !/^\s*\d{1,2}\s*(?:oc|o['’]?clock)?\s*$/i.test(input.value) && !/deg/i.test(input.value));
-        deps.changed(input);
+        deps.changed(input, { typed: true });
         return;
       }
       if (rule.percent) {
@@ -179,20 +196,20 @@ function attachSteppers(root, deps) {
         const bad = !parsed || parsed.percent < 0 || parsed.percent > 100;
         flagInvalid(field, bad);
         if (!bad) setBounds(field, parsed.percent, rule);
-        deps.changed(input);
+        deps.changed(input, { typed: true });
         return;
       }
       if (rule.count) {
         const parsed = parseCount(input.value);
         flagInvalid(field, parsed == null);
         if (parsed != null) setBounds(field, parsed, rule);
-        deps.changed(input);
+        deps.changed(input, { typed: true });
         return;
       }
       const parsed = deps.parse(input.value, rule.dim, input.dataset.unit);
       flagInvalid(field, !parsed);
       if (parsed) setBounds(field, parsed.si, rule);
-      deps.changed(input);
+      deps.changed(input, { typed: true });
     });
 
     // Clock picker buttons (role=radio inside role=radiogroup).
@@ -200,7 +217,7 @@ function attachSteppers(root, deps) {
       button.addEventListener("click", () => {
         input.value = `${button.dataset.hour} o'clock`;
         syncClock(field, Number(button.dataset.hour));
-        deps.changed(input);
+        deps.changed(input, { typed: false });
       });
     });
   });

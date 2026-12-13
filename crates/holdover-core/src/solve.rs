@@ -207,6 +207,7 @@ pub struct TableSpec {
 }
 
 pub fn solve_zero(shot: &Shot) -> Result<ZeroSolution> {
+    validate_shot(shot)?;
     let (angle, error, warnings) = bore_angle(shot)?;
     Ok(ZeroSolution {
         bore_angle_rad: angle,
@@ -220,8 +221,13 @@ pub fn solve(shot: &Shot, range_m: f64) -> Result<Solution> {
 }
 
 pub fn table(shot: &Shot, spec: TableSpec) -> Result<Solution> {
-    if spec.step_m <= 0.0 {
+    if !(spec.step_m.is_finite() && spec.step_m > 0.0) {
         return Err(Error::Invalid("table step must be positive"));
+    }
+    if !(spec.start_m.is_finite() && spec.end_m.is_finite()) || spec.start_m < 0.0 {
+        return Err(Error::Invalid(
+            "table bounds must be finite and non-negative",
+        ));
     }
     if spec.end_m + 1e-9 < spec.start_m {
         return Err(Error::Invalid("table end is before the start"));
@@ -241,6 +247,7 @@ pub fn table(shot: &Shot, spec: TableSpec) -> Result<Solution> {
 }
 
 fn solve_ranges(shot: &Shot, ranges: &[f64]) -> Result<Solution> {
+    validate_shot(shot)?;
     let (bore, zero_error, mut warnings) = bore_angle(shot)?;
     let air = shot.atmosphere.state()?;
     if air.pressure_kind_suspicious {
@@ -262,6 +269,7 @@ fn solve_ranges(shot: &Shot, ranges: &[f64]) -> Result<Solution> {
     if shot.effects.spin_drift && shot.twist.is_some() && shot.bullet.length_m.is_none() {
         warnings.push(Warning::SpinDriftMissingLength);
     }
+    let frame = frame_for(shot, bore);
     let mut points = Vec::with_capacity(flight.samples.len());
     for sample in &flight.samples {
         let mut pos = sample.position;
@@ -276,7 +284,6 @@ fn solve_ranges(shot: &Shot, ranges: &[f64]) -> Result<Solution> {
             0.0
         };
         pos[2] += spin;
-        let frame = frame_for(shot, bore);
         let miss = traj::miss(&frame, pos);
         let elevation = hold(
             -miss.scope_above_m,
@@ -566,6 +573,58 @@ fn adjusted_mv_with(shot: &Shot, air_c: f64, powder: Option<f64>) -> f64 {
     shot.mv_mps + sens * (powder - measured)
 }
 
+fn validate_shot(shot: &Shot) -> Result<()> {
+    if !(shot.mv_mps.is_finite() && shot.mv_mps > 0.0) {
+        return Err(Error::Invalid("muzzle velocity must be positive"));
+    }
+    if !(shot.sight_height_m.is_finite()
+        && shot.zero_offset_m.is_finite()
+        && shot.inclination_rad.is_finite()
+        && shot.cant_rad.is_finite()
+        && shot.latitude_rad.is_finite()
+        && shot.azimuth_rad.is_finite()
+        && shot.gravity_mps2.is_finite()
+        && shot.gravity_mps2 >= 0.0)
+    {
+        return Err(Error::Invalid("shot parameters must be finite"));
+    }
+    if !(shot.wind.speed_mps.is_finite()
+        && shot.wind.speed_mps >= 0.0
+        && shot.wind.from_clock_rad.is_finite())
+    {
+        return Err(Error::Invalid("wind speed and direction must be finite"));
+    }
+    if let Some(angle) = shot.bore_angle_rad {
+        if !angle.is_finite() {
+            return Err(Error::Invalid("bore angle must be finite"));
+        }
+    }
+    if let Some(zero_range) = shot.zero_range_m {
+        if !(zero_range.is_finite() && zero_range > 0.0) {
+            return Err(Error::Invalid("zero range must be positive"));
+        }
+    }
+    for v in [
+        shot.mv_temperature_c,
+        shot.powder_temperature_c,
+        shot.zero_powder_temperature_c,
+        shot.temperature_sensitivity_mps_per_c,
+    ]
+    .into_iter()
+    .flatten()
+    {
+        if !v.is_finite() {
+            return Err(Error::Invalid("temperature parameters must be finite"));
+        }
+    }
+    if let Some(click) = shot.click {
+        if !(click.value_rad.is_finite() && click.tracking_factor.is_finite()) {
+            return Err(Error::Invalid("scope click parameters must be finite"));
+        }
+    }
+    Ok(())
+}
+
 fn stability_of(shot: &Shot, mv: f64, air: &AirState) -> (Option<f64>, Option<f64>, bool) {
     let Some(twist) = shot.twist else {
         return (None, None, false);
@@ -573,7 +632,12 @@ fn stability_of(shot: &Shot, mv: f64, air: &AirState) -> (Option<f64>, Option<f6
     let Some(length) = shot.bullet.length_m else {
         return (None, None, false);
     };
-    if air.station_pressure_pa <= 0.0 {
+    if air.station_pressure_pa <= 0.0
+        || !(length.is_finite() && length > 0.0)
+        || !(twist.metres_per_turn.is_finite() && twist.metres_per_turn != 0.0)
+        || !(shot.bullet.diameter_m.is_finite() && shot.bullet.diameter_m > 0.0)
+        || !(mv.is_finite() && mv > 0.0)
+    {
         return (None, None, false);
     }
     let (sg, corrected) = sg_for_shot(
@@ -586,4 +650,83 @@ fn stability_of(shot: &Shot, mv: f64, air: &AirState) -> (Option<f64>, Option<f6
         air.station_pressure_pa,
     );
     (Some(sg), Some(corrected), true)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::drag::{BcBand, BcReference, DragModel};
+
+    fn sample_shot() -> Shot {
+        let mut shot = Shot::basic(
+            820.0,
+            Bullet {
+                weight_kg: 0.01134,
+                diameter_m: 0.00782,
+                length_m: Some(0.0315),
+                drag: DragSpec::Standard {
+                    model: DragModel::G7,
+                    bands: vec![BcBand {
+                        bc_lb_per_in2: 0.243,
+                        min_mps: 0.0,
+                        reference: BcReference::Icao,
+                    }],
+                },
+            },
+            Atmosphere::icao(),
+        );
+        shot.sight_height_m = 0.045;
+        shot.zero_range_m = Some(100.0);
+        shot
+    }
+
+    #[test]
+    fn rejects_non_finite_table_and_shot_inputs() {
+        let shot = sample_shot();
+        assert!(table(
+            &shot,
+            TableSpec {
+                start_m: f64::NAN,
+                end_m: 100.0,
+                step_m: 10.0,
+            }
+        )
+        .is_err());
+        assert!(table(
+            &shot,
+            TableSpec {
+                start_m: 0.0,
+                end_m: 100.0,
+                step_m: f64::NAN,
+            }
+        )
+        .is_err());
+        assert!(solve(&shot, f64::NAN).is_err());
+
+        let mut bad_shot = sample_shot();
+        bad_shot.mv_mps = f64::NAN;
+        assert!(solve(&bad_shot, 100.0).is_err());
+
+        let mut zero_twist = sample_shot();
+        zero_twist.twist = Some(Twist {
+            metres_per_turn: 0.0,
+            hand: TwistHand::Right,
+        });
+        let sol = solve(&zero_twist, 100.0).unwrap();
+        assert_eq!(sol.points[0].sg, None);
+    }
+
+    #[test]
+    fn drag_clamped_warning_tracks_clamping_during_integration() {
+        // Custom drag curve ending at Mach 1.5; muzzle is ~Mach 2.4, while at
+        // 600 m the bullet has slowed below Mach 1.5. Clamping happened during
+        // integration even though the sample point itself is inside the curve.
+        let mut shot = sample_shot();
+        shot.bullet.drag = DragSpec::Custom {
+            points: vec![(0.0, 0.25), (1.0, 0.45), (1.5, 0.35)],
+        };
+        let sol = solve(&shot, 600.0).unwrap();
+        assert!(sol.points[0].mach < 1.5);
+        assert!(sol.warnings.contains(&Warning::DragClamped));
+    }
 }

@@ -379,13 +379,15 @@ body.field .lead-result .clicks {
   height: 0.8rem;
   margin-right: 0.3rem;
   background: var(--chart-0);
+  border-color: var(--chart-0);
 }
 
-.swatch-1 { background: var(--chart-1); }
-.swatch-2 { background: var(--chart-2); }
-.swatch-3 { background: var(--chart-3); }
-.swatch-4 { background: var(--chart-4); }
-.swatch-5 { background: var(--chart-5); }
+.swatch-0 { background: var(--chart-0); border-color: var(--chart-0); }
+.swatch-1 { background: var(--chart-1); border-color: var(--chart-1); }
+.swatch-2 { background: var(--chart-2); border-color: var(--chart-2); }
+.swatch-3 { background: var(--chart-3); border-color: var(--chart-3); }
+.swatch-4 { background: var(--chart-4); border-color: var(--chart-4); }
+.swatch-5 { background: var(--chart-5); border-color: var(--chart-5); }
 
 .chart .transonic {
   fill: var(--warning);
@@ -400,6 +402,14 @@ body.field .lead-result .clicks {
   border-top: none;
   print-color-adjust: exact;
   -webkit-print-color-adjust: exact;
+}
+
+.scale-bar-100 {
+  width: 100mm;
+}
+
+.scale-bar-50 {
+  width: 50mm;
 }
 
 .scale-bar-print {
@@ -877,6 +887,41 @@ body.fit-solve .solve {
     transform: none !important;
     zoom: 1 !important;
   }
+  @page card-compact { size: 90mm 50mm; margin: 10mm; }
+  @page card-a6 { size: 105mm 148mm; margin: 10mm; }
+  @page card-a5 { size: 148mm 210mm; margin: 10mm; }
+  @page card-a4 { size: 210mm 297mm; margin: 10mm; }
+  @page card-letter { size: 215.9mm 279.4mm; margin: 10mm; }
+
+  html[data-card-page="compact"] body { page: card-compact; }
+  html[data-card-page="compact"] .page,
+  html[data-card-page="compact"] .card,
+  html[data-card-page="compact"] .print-sheet { width: 70mm; max-width: 70mm; margin: 0; padding: 0; }
+  html[data-card-page="compact"] .scale-bar-print { width: 50mm !important; min-width: 50mm !important; max-width: 50mm !important; height: 8mm !important; }
+
+  html[data-card-page="a6"] body { page: card-a6; }
+  html[data-card-page="a6"] .page,
+  html[data-card-page="a6"] .card,
+  html[data-card-page="a6"] .print-sheet { width: 85mm; max-width: 85mm; margin: 0; padding: 0; }
+  html[data-card-page="a6"] .scale-bar-print { width: 50mm !important; min-width: 50mm !important; max-width: 50mm !important; height: 8mm !important; }
+
+  html[data-card-page="a5"] body { page: card-a5; }
+  html[data-card-page="a5"] .page,
+  html[data-card-page="a5"] .card,
+  html[data-card-page="a5"] .print-sheet { width: 128mm; max-width: 128mm; margin: 0; padding: 0; }
+  html[data-card-page="a5"] .scale-bar-print { width: 100mm !important; min-width: 100mm !important; max-width: 100mm !important; height: 8mm !important; }
+
+  html[data-card-page="a4"] body { page: card-a4; }
+  html[data-card-page="a4"] .page,
+  html[data-card-page="a4"] .card,
+  html[data-card-page="a4"] .print-sheet { width: 190mm; max-width: 190mm; margin: 0; padding: 0; }
+  html[data-card-page="a4"] .scale-bar-print { width: 100mm !important; min-width: 100mm !important; max-width: 100mm !important; height: 8mm !important; }
+
+  html[data-card-page="letter"] body { page: card-letter; }
+  html[data-card-page="letter"] .page,
+  html[data-card-page="letter"] .card,
+  html[data-card-page="letter"] .print-sheet { width: 195.9mm; max-width: 195.9mm; margin: 0; padding: 0; }
+  html[data-card-page="letter"] .scale-bar-print { width: 100mm !important; min-width: 100mm !important; max-width: 100mm !important; height: 8mm !important; }
 }
 
 .groups {
