@@ -349,11 +349,23 @@ fn run() -> Result<(), String> {
             };
             let fit = true_drag(&shot, &pairs, mode).map_err(|e| e.to_string())?;
             if json {
+                let pieces: Vec<_> = fit
+                    .pieces
+                    .iter()
+                    .map(|piece| {
+                        serde_json::json!({
+                            "mach_min": piece.mach_min,
+                            "mach_max": piece.mach_max,
+                            "multiplier": piece.multiplier,
+                        })
+                    })
+                    .collect();
                 println!(
                     "{}",
                     serde_json::json!({
                         "bc_multiplier": fit.bc_multiplier,
                         "cd_multiplier": fit.cd_multiplier,
+                        "pieces": pieces,
                         "large_change": fit.large_change,
                         "guidance": fit.guidance,
                         "disclaimer": DISCLAIMER,
@@ -364,6 +376,14 @@ fn run() -> Result<(), String> {
                     "BC ×{:.3} (Cd ×{:.3}). {}",
                     fit.bc_multiplier, fit.cd_multiplier, fit.guidance
                 );
+                if piecewise {
+                    for piece in &fit.pieces {
+                        println!(
+                            "  Mach {:.2}–{:.2}: Cd ×{:.3}",
+                            piece.mach_min, piece.mach_max, piece.multiplier
+                        );
+                    }
+                }
                 if fit.large_change {
                     println!("The BC change is larger than 10%.");
                 }
@@ -429,17 +449,7 @@ fn run() -> Result<(), String> {
             }
         }
         Command::Chrono { shots, json } => {
-            let mut speeds = Vec::new();
-            for part in shots.split([',', ';', '\n']) {
-                let part = part.trim();
-                if part.is_empty() {
-                    continue;
-                }
-                speeds.push(
-                    parse_quantity(part, Dimension::Velocity, Some("mps"))
-                        .map_err(|e| e.to_string())?,
-                );
-            }
+            let speeds = parse_chrono_shots(&shots)?;
             let stats = chrono_stats(&speeds).map_err(|e| e.to_string())?;
             if json {
                 println!(
@@ -548,6 +558,7 @@ fn emit_solution(solution: &holdover_core::Solution, json: bool) {
                     "elevation_direction": direction_name(point.elevation.direction),
                     "elevation_clicks": point.elevation.clicks,
                     "windage_mrad": point.windage.mrad,
+                    "windage_moa": point.windage.moa,
                     "windage_iphy": point.windage.iphy,
                     "windage_cm_per_100m": point.windage.cm_per_100m,
                     "windage_direction": direction_name(point.windage.direction),
@@ -922,6 +933,63 @@ impl AtmoProfile {
     }
 }
 
+fn parse_chrono_shots(shots: &str) -> Result<Vec<f64>, String> {
+    let mut entries: Vec<(String, Option<String>)> = Vec::new();
+    for token in shots
+        .split(|c: char| c == ',' || c == ';' || c.is_whitespace())
+        .filter(|s| !s.is_empty())
+    {
+        let normalized = token.replace('\u{2212}', "-");
+        let bytes = normalized.as_bytes();
+        let starts_number = bytes.first().is_some_and(|&b| {
+            b.is_ascii_digit()
+                || ((b == b'+' || b == b'-')
+                    && bytes
+                        .get(1)
+                        .is_some_and(|n| n.is_ascii_digit() || *n == b'.'))
+        });
+        if starts_number {
+            let mut idx = 0usize;
+            if bytes[idx] == b'+' || bytes[idx] == b'-' {
+                idx += 1;
+            }
+            while idx < bytes.len()
+                && (bytes[idx].is_ascii_digit()
+                    || bytes[idx] == b'.'
+                    || bytes[idx] == b','
+                    || bytes[idx] == b'/')
+            {
+                idx += 1;
+            }
+            let num_part = normalized[..idx].to_string();
+            let unit_part = normalized[idx..].trim();
+            let unit = if unit_part.is_empty() {
+                None
+            } else {
+                Some(unit_part.to_string())
+            };
+            entries.push((num_part, unit));
+        } else if let Some((_, unit_slot)) = entries.last_mut().filter(|(_, u)| u.is_none()) {
+            *unit_slot = Some(normalized);
+        } else {
+            return Err(format!("unexpected chronograph token '{token}'"));
+        }
+    }
+    let trailing_unit = entries
+        .last()
+        .and_then(|(_, unit)| unit.as_deref())
+        .unwrap_or("mps");
+    let mut speeds = Vec::with_capacity(entries.len());
+    for (num, unit) in &entries {
+        let chosen_unit = unit.as_deref().unwrap_or(trailing_unit);
+        let text = format!("{num} {chosen_unit}");
+        speeds.push(
+            parse_quantity(&text, Dimension::Velocity, Some("mps")).map_err(|e| e.to_string())?,
+        );
+    }
+    Ok(speeds)
+}
+
 fn atmosphere_from_parts(
     temperature: &str,
     pressure: &str,
@@ -929,12 +997,17 @@ fn atmosphere_from_parts(
     humidity: &str,
     altitude: &str,
 ) -> Result<Atmosphere, String> {
-    let mut humidity: f64 = humidity
-        .trim()
-        .trim_end_matches('%')
+    let trimmed = humidity.trim();
+    let is_percent = trimmed.ends_with('%');
+    let raw_humidity = if is_percent {
+        trimmed.trim_end_matches('%').trim()
+    } else {
+        trimmed
+    };
+    let mut humidity: f64 = raw_humidity
         .parse()
         .map_err(|_| "humidity must be a number")?;
-    if humidity > 1.0 {
+    if is_percent || humidity > 1.0 {
         humidity /= 100.0;
     }
     Ok(Atmosphere {
@@ -1004,5 +1077,44 @@ fn check_group_fixture(json: bool) -> Result<(), String> {
         Err(format!(
             "the synthetic group missed the tolerance: {report}"
         ))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn chrono_shots_splits_whitespace_and_applies_trailing_unit() {
+        let spaced = parse_chrono_shots("800 805 810").unwrap();
+        assert_eq!(spaced, vec![800.0, 805.0, 810.0]);
+
+        let fps_trailing = parse_chrono_shots("2600 2610 2620 fps").unwrap();
+        assert_eq!(fps_trailing.len(), 3);
+        assert!((fps_trailing[0] - 2600.0 * 0.3048).abs() < 1e-9);
+        assert!((fps_trailing[2] - 2620.0 * 0.3048).abs() < 1e-9);
+
+        let comma_trailing = parse_chrono_shots("2600, 2610 fps").unwrap();
+        assert_eq!(comma_trailing.len(), 2);
+        assert!((comma_trailing[0] - 2600.0 * 0.3048).abs() < 1e-9);
+
+        let mixed = parse_chrono_shots("800 m/s, 2600 fps").unwrap();
+        assert!((mixed[0] - 800.0).abs() < 1e-9);
+        assert!((mixed[1] - 2600.0 * 0.3048).abs() < 1e-9);
+    }
+
+    #[test]
+    fn humidity_percent_suffix_always_divides_by_100() {
+        let one_pct = atmosphere_from_parts("15C", "1013.25hPa", "station", "1%", "0m").unwrap();
+        assert!((one_pct.humidity - 0.01).abs() < 1e-12);
+
+        let half_pct = atmosphere_from_parts("15C", "1013.25hPa", "station", "0.5%", "0m").unwrap();
+        assert!((half_pct.humidity - 0.005).abs() < 1e-12);
+
+        let bare_frac = atmosphere_from_parts("15C", "1013.25hPa", "station", "0.5", "0m").unwrap();
+        assert!((bare_frac.humidity - 0.5).abs() < 1e-12);
+
+        let bare_pct = atmosphere_from_parts("15C", "1013.25hPa", "station", "50", "0m").unwrap();
+        assert!((bare_pct.humidity - 0.5).abs() < 1e-12);
     }
 }

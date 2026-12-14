@@ -3,9 +3,11 @@
 //! Settings hold the unit preset. Changing that preset does not update record
 //! bodies, so a save/reload after a switch keeps the same normalized values.
 
-use std::fs;
+use std::fs::{self, OpenOptions};
+use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use sha2::{Digest, Sha256};
 
@@ -165,28 +167,114 @@ struct PriorRow {
     revision: i64,
 }
 
+pub enum DocumentOpenSource {
+    File(PathBuf),
+    Link(String),
+}
+
+pub(crate) fn secure_temp_dir() -> Result<PathBuf, String> {
+    let dir = if let Ok(runtime) = std::env::var("XDG_RUNTIME_DIR") {
+        let trimmed = runtime.trim();
+        if !trimmed.is_empty() {
+            PathBuf::from(trimmed).join("holdover/tmp")
+        } else {
+            fallback_temp_dir()
+        }
+    } else {
+        fallback_temp_dir()
+    };
+    fs::create_dir_all(&dir).map_err(|err| err.to_string())?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let meta = fs::symlink_metadata(&dir).map_err(|err| err.to_string())?;
+        if meta.file_type().is_symlink() || !meta.is_dir() {
+            return Err("the temporary directory is not safe to use".into());
+        }
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o700))
+            .map_err(|err| err.to_string())?;
+    }
+    Ok(dir)
+}
+
+fn fallback_temp_dir() -> PathBuf {
+    if let Ok(cache) = std::env::var("XDG_CACHE_HOME") {
+        let trimmed = cache.trim();
+        if !trimmed.is_empty() {
+            return PathBuf::from(trimmed).join("holdover/tmp");
+        }
+    }
+    if let Ok(home) = std::env::var("HOME") {
+        let trimmed = home.trim();
+        if !trimmed.is_empty() {
+            return PathBuf::from(trimmed).join(".cache/holdover/tmp");
+        }
+    }
+    #[cfg(all(unix, not(target_os = "android")))]
+    let suffix = format!("holdover-uid-{}", unsafe { libc::geteuid() });
+    #[cfg(not(all(unix, not(target_os = "android"))))]
+    let suffix = format!("holdover-pid-{}", std::process::id());
+    std::env::temp_dir().join(suffix)
+}
+
+pub(crate) fn write_temp_file(prefix: &str, ext: &str, bytes: &[u8]) -> Result<PathBuf, String> {
+    static TEMP_FILE_SEQ: AtomicU64 = AtomicU64::new(0);
+    let dir = secure_temp_dir()?;
+    let stamp = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_secs())
+        .unwrap_or(0);
+    let pid = std::process::id();
+    for _ in 0..8 {
+        let seq = TEMP_FILE_SEQ.fetch_add(1, Ordering::Relaxed);
+        let nonce = Uuid::new_v4().simple();
+        let path = dir.join(format!("{prefix}-{stamp}-{pid}-{seq}-{nonce}.{ext}"));
+        let mut opts = OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        match opts.open(&path) {
+            Ok(mut file) => {
+                file.write_all(bytes).map_err(|err| err.to_string())?;
+                return Ok(path);
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(err) => return Err(err.to_string()),
+        }
+    }
+    Err("could not create a unique temporary file".into())
+}
+
 impl Store {
     pub fn open(path: &Path) -> Result<Self, String> {
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent).map_err(|err| err.to_string())?;
         }
         let conn = Connection::open(path).map_err(|err| err.to_string())?;
+        conn.busy_timeout(Duration::from_secs(5))
+            .map_err(|err| err.to_string())?;
         conn.pragma_update(None, "journal_mode", "WAL")
             .map_err(|err| err.to_string())?;
         let version: i64 = conn
             .query_row("PRAGMA user_version", [], |row| row.get(0))
-            .unwrap_or(0);
+            .map_err(|err| err.to_string())?;
         if version < 1 {
-            conn.execute_batch(SCHEMA).map_err(|err| err.to_string())?;
-            conn.pragma_update(None, "user_version", 1)
+            let tx = conn
+                .unchecked_transaction()
                 .map_err(|err| err.to_string())?;
-            conn.execute(
+            tx.execute_batch(SCHEMA).map_err(|err| err.to_string())?;
+            tx.pragma_update(None, "user_version", 1)
+                .map_err(|err| err.to_string())?;
+            tx.execute(
                 "INSERT INTO meta (key, value) VALUES ('device_id', ?1)",
                 params![Uuid::new_v4().to_string()],
             )
             .map_err(|err| err.to_string())?;
             let units = UnitSet::metric();
-            conn.execute(
+            tx.execute(
                 "INSERT INTO settings (
                     id, onboarded, preset, units_json, appearance, large_text, reduced_motion,
                     card_pinned, angular, active_profile_id, current_air_json, effects_json,
@@ -195,6 +283,7 @@ impl Store {
                     '10 m', '1 mps', '300 m', '0 mps', '12oc', '0 deg')",
                 params![units.to_json().to_string(), default_air().to_string(), default_effects().to_string()],
             ).map_err(|err| err.to_string())?;
+            tx.commit().map_err(|err| err.to_string())?;
         }
         conn.execute_batch(
             "CREATE TABLE IF NOT EXISTS sync_base (
@@ -227,6 +316,36 @@ impl Store {
             conn,
             db_path: path.to_path_buf(),
         })
+    }
+
+    fn with_tx<T>(&self, f: impl FnOnce() -> Result<T, String>) -> Result<T, String> {
+        if self.conn.is_autocommit() {
+            let tx = self
+                .conn
+                .unchecked_transaction()
+                .map_err(|err| err.to_string())?;
+            let result = f()?;
+            tx.commit().map_err(|err| err.to_string())?;
+            Ok(result)
+        } else {
+            self.conn
+                .execute_batch("SAVEPOINT sp_nested")
+                .map_err(|err| err.to_string())?;
+            match f() {
+                Ok(value) => {
+                    self.conn
+                        .execute_batch("RELEASE SAVEPOINT sp_nested")
+                        .map_err(|err| err.to_string())?;
+                    Ok(value)
+                }
+                Err(err) => {
+                    let _ = self.conn.execute_batch(
+                        "ROLLBACK TO SAVEPOINT sp_nested; RELEASE SAVEPOINT sp_nested",
+                    );
+                    Err(err)
+                }
+            }
+        }
     }
 
     pub fn device_id(&self) -> Result<String, String> {
@@ -338,59 +457,87 @@ impl Store {
         if !matches!(appearance, "follow" | "light" | "dark") {
             return Err("appearance must be follow, light, or dark".into());
         }
-        if let Some(paper) = body.get("paper").and_then(|value| value.as_str()) {
+        let paper = body.get("paper").and_then(|value| value.as_str());
+        if let Some(paper) = paper {
             if card_page(paper).is_none() {
                 return Err(format!("unknown card size {paper}"));
             }
         }
-        self.conn.execute(
-            "UPDATE settings SET preset = ?1, units_json = ?2, appearance = ?3, large_text = ?4,
-             reduced_motion = ?5, card_pinned = ?6, angular = ?7 WHERE id = 1",
-            params![
-                units.preset,
-                units.to_json().to_string(),
-                appearance,
-                bool_or(body, "large_text", false) as i64,
-                bool_or(body, "reduced_motion", false) as i64,
-                bool_or(body, "card_pinned", false) as i64,
-                units.angular
-            ],
-        ).map_err(|err| err.to_string())?;
-        if let Some(paper) = body.get("paper").and_then(|value| value.as_str()) {
-            self.remember_paper(paper)?;
-        }
-        if let Some(step) = body.get("range_step").and_then(|value| value.as_str()) {
-            let step = step.trim();
-            if step.is_empty() {
-                return Err("range step is empty".into());
+        let range_step = match body.get("range_step").and_then(|value| value.as_str()) {
+            Some(step) => {
+                let step = step.trim();
+                if step.is_empty() {
+                    return Err("range step is empty".into());
+                }
+                Some(step)
             }
-            self.conn
-                .execute(
-                    "UPDATE settings SET range_step = ?1 WHERE id = 1",
-                    params![step],
-                )
-                .map_err(|err| err.to_string())?;
-        }
-        if let Some(step) = body.get("wind_step").and_then(|value| value.as_str()) {
-            let step = step.trim();
-            if step.is_empty() {
-                return Err("wind step is empty".into());
+            None => None,
+        };
+        let wind_step = match body.get("wind_step").and_then(|value| value.as_str()) {
+            Some(step) => {
+                let step = step.trim();
+                if step.is_empty() {
+                    return Err("wind step is empty".into());
+                }
+                Some(step)
             }
-            self.conn
-                .execute(
-                    "UPDATE settings SET wind_step = ?1 WHERE id = 1",
-                    params![step],
-                )
-                .map_err(|err| err.to_string())?;
-        }
-        if body.get("weather_place").is_some()
-            || body.get("weather_latitude").is_some()
-            || body.get("weather_longitude").is_some()
-            || body.get("weather_stale_minutes").is_some()
+            None => None,
+        };
+        if body.get("weather_latitude").is_some()
+            && parse_coord(&coord_text(body, "weather_latitude"), -90.0, 90.0).is_err()
         {
-            self.save_weather_place(body)?;
+            return Err("place-latitude".into());
         }
-        Ok(())
+        if body.get("weather_longitude").is_some()
+            && parse_coord(&coord_text(body, "weather_longitude"), -180.0, 180.0).is_err()
+        {
+            return Err("place-longitude".into());
+        }
+        if body.get("weather_stale_minutes").is_some() {
+            let _ = stale_minutes(body.get("weather_stale_minutes"))?;
+        }
+        self.with_tx(|| {
+            self.conn.execute(
+                "UPDATE settings SET preset = ?1, units_json = ?2, appearance = ?3, large_text = ?4,
+                 reduced_motion = ?5, card_pinned = ?6, angular = ?7 WHERE id = 1",
+                params![
+                    units.preset,
+                    units.to_json().to_string(),
+                    appearance,
+                    bool_or(body, "large_text", false) as i64,
+                    bool_or(body, "reduced_motion", false) as i64,
+                    bool_or(body, "card_pinned", false) as i64,
+                    units.angular
+                ],
+            ).map_err(|err| err.to_string())?;
+            if let Some(paper) = paper {
+                self.remember_paper(paper)?;
+            }
+            if let Some(step) = range_step {
+                self.conn
+                    .execute(
+                        "UPDATE settings SET range_step = ?1 WHERE id = 1",
+                        params![step],
+                    )
+                    .map_err(|err| err.to_string())?;
+            }
+            if let Some(step) = wind_step {
+                self.conn
+                    .execute(
+                        "UPDATE settings SET wind_step = ?1 WHERE id = 1",
+                        params![step],
+                    )
+                    .map_err(|err| err.to_string())?;
+            }
+            if body.get("weather_place").is_some()
+                || body.get("weather_latitude").is_some()
+                || body.get("weather_longitude").is_some()
+                || body.get("weather_stale_minutes").is_some()
+            {
+                self.save_weather_place(body)?;
+            }
+            Ok(())
+        })
     }
 
     pub fn save_weather_place(&self, body: &Value) -> Result<(), String> {
@@ -476,19 +623,21 @@ impl Store {
     }
 
     pub fn complete_onboarding(&self, body: &Value) -> Result<(), String> {
-        self.set_preferences(body)?;
-        if body
-            .get("example")
-            .and_then(|v| v.as_bool())
-            .unwrap_or(false)
-        {
-            let id = self.seed_example()?;
-            self.set_active(&id)?;
-        }
-        self.conn
-            .execute("UPDATE settings SET onboarded = 1 WHERE id = 1", [])
-            .map_err(|err| err.to_string())?;
-        Ok(())
+        self.with_tx(|| {
+            self.set_preferences(body)?;
+            if body
+                .get("example")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false)
+            {
+                let id = self.seed_example()?;
+                self.set_active(&id)?;
+            }
+            self.conn
+                .execute("UPDATE settings SET onboarded = 1 WHERE id = 1", [])
+                .map_err(|err| err.to_string())?;
+            Ok(())
+        })
     }
 
     pub fn save_rifle(&self, body: &Value) -> Result<Value, String> {
@@ -659,6 +808,7 @@ impl Store {
     }
 
     pub fn save_profile(&self, body: &Value) -> Result<Value, String> {
+        let label = required_text(body, "label")?;
         let rifle_id = required_text(body, "rifle_id")?;
         let scope_id = required_text(body, "scope_id")?;
         let load_id = required_text(body, "load_id")?;
@@ -668,76 +818,79 @@ impl Store {
         let (range_m, range_text) = required_qty(body, "zero_range", Dimension::Length, "m")?;
         let (offset_m, offset_text) = required_qty(body, "zero_offset", Dimension::Length, "cm")?;
         let air = parse_air(body, "zero_")?;
-        let existing = self.profile_air_id(body.get("id").and_then(|v| v.as_str()).unwrap_or(""));
-        let air_id = if let Some(id) = existing {
-            let mut air_body = air_body(&air);
-            air_body["label"] = json!("Zero atmosphere");
-            self.write_record("atmosphere", &json!({"id": id}), air_body)?;
-            id
-        } else {
-            let mut air_body = air_body(&air);
-            air_body["label"] = json!("Zero atmosphere");
-            self.write_record("atmosphere", &json!({}), air_body)?
-        };
-        let mut record = json!({
-            "label": required_text(body, "label")?,
-            "rifle_id": rifle_id,
-            "scope_id": scope_id,
-            "load_id": load_id,
-            "zero_range_m": range_m,
-            "zero_range_text": range_text,
-            "zero_offset_m": offset_m,
-            "zero_offset_text": offset_text,
-            "zero_atmosphere_id": air_id,
-        });
-        put_qty(
-            &mut record,
-            "zero_powder",
-            optional_qty(body, "zero_powder", Dimension::Temperature, "C")?,
-        )?;
-        if let Some(id) = body
-            .get("id")
-            .and_then(|v| v.as_str())
-            .filter(|s| !s.is_empty())
-        {
-            if let Ok(existing) = self.body("profile", id) {
-                if let Some(truing) = existing.get("truing") {
-                    record["truing"] = truing.clone();
+        let zero_powder = optional_qty(body, "zero_powder", Dimension::Temperature, "C")?;
+        let id = self.with_tx(|| {
+            let existing =
+                self.profile_air_id(body.get("id").and_then(|v| v.as_str()).unwrap_or(""));
+            let air_id = if let Some(id) = existing {
+                let mut air_body = air_body(&air);
+                air_body["label"] = json!("Zero atmosphere");
+                self.write_record("atmosphere", &json!({"id": id}), air_body)?;
+                id
+            } else {
+                let mut air_body = air_body(&air);
+                air_body["label"] = json!("Zero atmosphere");
+                self.write_record("atmosphere", &json!({}), air_body)?
+            };
+            let mut record = json!({
+                "label": label,
+                "rifle_id": rifle_id,
+                "scope_id": scope_id,
+                "load_id": load_id,
+                "zero_range_m": range_m,
+                "zero_range_text": range_text,
+                "zero_offset_m": offset_m,
+                "zero_offset_text": offset_text,
+                "zero_atmosphere_id": air_id,
+            });
+            put_qty(&mut record, "zero_powder", zero_powder)?;
+            if let Some(id) = body
+                .get("id")
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.is_empty())
+            {
+                if let Ok(existing) = self.body("profile", id) {
+                    if let Some(truing) = existing.get("truing") {
+                        record["truing"] = truing.clone();
+                    }
                 }
             }
-        }
-        let id = self.write_record("profile", body, record)?;
-        if self.active_id()?.is_empty() {
-            self.set_active(&id)?;
-        }
+            let id = self.write_record("profile", body, record)?;
+            if self.active_id()?.is_empty() {
+                self.set_active(&id)?;
+            }
+            Ok(id)
+        })?;
         self.profile_value(&id)
     }
 
     pub fn delete_record(&self, kind: &str, id: &str) -> Result<(), String> {
-        self.ensure_unlinked(kind, id)?;
-        let now = now_iso();
-        let device = self.device_id()?;
-        let changed = self
-            .conn
-            .execute(
-                "UPDATE records SET deleted_at = ?1, updated_at = ?1, revision = revision + 1,
-                    device_id = ?4
-             WHERE id = ?2 AND kind = ?3 AND deleted_at IS NULL",
-                params![now, id, kind, device],
-            )
-            .map_err(|err| err.to_string())?;
-        if changed == 0 {
-            return Err("record not found".into());
-        }
-        if kind == "profile" {
-            self.conn
+        self.with_tx(|| {
+            self.ensure_unlinked(kind, id)?;
+            let now = now_iso();
+            let device = self.device_id()?;
+            let changed = self
+                .conn
                 .execute(
-                    "UPDATE settings SET active_profile_id = '' WHERE active_profile_id = ?1",
-                    params![id],
+                    "UPDATE records SET deleted_at = ?1, updated_at = ?1, revision = revision + 1,
+                        device_id = ?4
+                 WHERE id = ?2 AND kind = ?3 AND deleted_at IS NULL",
+                    params![now, id, kind, device],
                 )
                 .map_err(|err| err.to_string())?;
-        }
-        Ok(())
+            if changed == 0 {
+                return Err("record not found".into());
+            }
+            if kind == "profile" {
+                self.conn
+                    .execute(
+                        "UPDATE settings SET active_profile_id = '' WHERE active_profile_id = ?1",
+                        params![id],
+                    )
+                    .map_err(|err| err.to_string())?;
+            }
+            Ok(())
+        })
     }
 
     /// Bring back a soft-deleted record. The body is unchanged.
@@ -882,8 +1035,8 @@ impl Store {
         self.record_value("document", &id)
     }
 
-    /// Path or URL the shell can hand to the system opener. The bytes are never executed.
-    pub fn document_target(&self, id: &str) -> Result<Value, String> {
+    /// Locate the stored blob or link for a document without performing file I/O.
+    pub(crate) fn document_open_source(&self, id: &str) -> Result<DocumentOpenSource, String> {
         let doc = self.body("document", id)?;
         if let Some(hash) = doc
             .get("sha256")
@@ -891,15 +1044,7 @@ impl Store {
             .filter(|s| !s.is_empty())
         {
             let path = self.blob_path(hash)?;
-            if !path.is_file() {
-                return Err("the PDF is not on this computer".into());
-            }
-            let dest = std::env::temp_dir().join(format!("holdover-{}.pdf", &hash[..12]));
-            fs::copy(&path, &dest).map_err(|err| err.to_string())?;
-            return Ok(json!({
-                "kind": "file",
-                "path": dest.display().to_string(),
-            }));
+            return Ok(DocumentOpenSource::File(path));
         }
         if let Some(url) = doc
             .get("link_url")
@@ -909,9 +1054,26 @@ impl Store {
             if !is_http_url(url) {
                 return Err("a link has to start with http:// or https://".into());
             }
-            return Ok(json!({ "kind": "link", "path": url }));
+            return Ok(DocumentOpenSource::Link(url.to_string()));
         }
         Err("this document has no file and no link".into())
+    }
+
+    /// Path or URL the shell can hand to the system opener. The bytes are never executed.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub fn document_target(&self, id: &str) -> Result<Value, String> {
+        match self.document_open_source(id)? {
+            DocumentOpenSource::File(path) => {
+                let bytes =
+                    fs::read(&path).map_err(|_| "the PDF is not on this computer".to_string())?;
+                let dest = write_temp_file("holdover-doc", "pdf", &bytes)?;
+                Ok(json!({
+                    "kind": "file",
+                    "path": dest.display().to_string(),
+                }))
+            }
+            DocumentOpenSource::Link(url) => Ok(json!({ "kind": "link", "path": url })),
+        }
     }
 
     pub fn set_active(&self, id: &str) -> Result<(), String> {
@@ -1027,7 +1189,37 @@ impl Store {
             "rifles": rifles,
         });
         for (key, kind) in crate::library::RECORD_SECTIONS.iter().skip(1) {
-            doc[*key] = json!(self.kind_export(kind)?);
+            let mut rows = self.kind_export(kind)?;
+            if *kind == "group" && !include_location {
+                for group in &mut rows {
+                    strip_coordinates(group);
+                    if let Some(atm) = group.get_mut("atmosphere") {
+                        strip_coordinates(atm);
+                    }
+                }
+            } else if *kind == "history" {
+                for entry in &mut rows {
+                    let subject = entry
+                        .get("subject_kind")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .to_string();
+                    if subject == "rifle" {
+                        if let Some(snap) = entry.get_mut("snapshot").and_then(Value::as_object_mut)
+                        {
+                            snap.insert("serial".into(), json!(""));
+                        }
+                    } else if subject == "group" && !include_location {
+                        if let Some(snap) = entry.get_mut("snapshot") {
+                            strip_coordinates(snap);
+                            if let Some(atm) = snap.get_mut("atmosphere") {
+                                strip_coordinates(atm);
+                            }
+                        }
+                    }
+                }
+            }
+            doc[*key] = json!(rows);
         }
         Ok(doc)
     }
@@ -1303,34 +1495,36 @@ impl Store {
         request: &Value,
         body: Value,
     ) -> Result<String, String> {
-        let now = now_iso();
-        if let Some(id) = request
-            .get("id")
-            .and_then(|v| v.as_str())
-            .filter(|s| !s.is_empty())
-        {
-            if kind != "history" {
-                self.snapshot_previous(kind, id, &body)?;
+        self.with_tx(|| {
+            let now = now_iso();
+            if let Some(id) = request
+                .get("id")
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.is_empty())
+            {
+                if kind != "history" {
+                    self.snapshot_previous(kind, id, &body)?;
+                }
+                let device = self.device_id()?;
+                let prior = self.prior_row(id)?;
+                let changed = self
+                    .conn
+                    .execute(
+                        "UPDATE records SET body = ?1, updated_at = ?2, revision = revision + 1,
+                        device_id = ?5
+                     WHERE id = ?3 AND kind = ?4 AND deleted_at IS NULL",
+                        params![body.to_string(), now, id, kind, device],
+                    )
+                    .map_err(|err| err.to_string())?;
+                if changed == 0 {
+                    return Err(format!("{kind} was not found"));
+                }
+                let revision = prior.as_ref().map(|row| row.revision + 1).unwrap_or(1);
+                self.restamp(id, prior.as_ref(), &body, &now, &device, revision)?;
+                return Ok(id.to_string());
             }
-            let device = self.device_id()?;
-            let prior = self.prior_row(id)?;
-            let changed = self
-                .conn
-                .execute(
-                    "UPDATE records SET body = ?1, updated_at = ?2, revision = revision + 1,
-                    device_id = ?5
-                 WHERE id = ?3 AND kind = ?4 AND deleted_at IS NULL",
-                    params![body.to_string(), now, id, kind, device],
-                )
-                .map_err(|err| err.to_string())?;
-            if changed == 0 {
-                return Err(format!("{kind} was not found"));
-            }
-            let revision = prior.as_ref().map(|row| row.revision + 1).unwrap_or(1);
-            self.restamp(id, prior.as_ref(), &body, &now, &device, revision)?;
-            return Ok(id.to_string());
-        }
-        self.insert_record(kind, &body)
+            self.insert_record(kind, &body)
+        })
     }
 
     fn insert_record(&self, kind: &str, body: &Value) -> Result<String, String> {
@@ -1632,12 +1826,14 @@ impl Store {
     }
 
     fn write_blob(&self, bytes: &[u8]) -> Result<String, String> {
+        static BLOB_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
         let hash = hex_encode(&Sha256::digest(bytes));
         let dir = self.blob_dir();
         fs::create_dir_all(&dir).map_err(|err| err.to_string())?;
         let path = self.blob_path(&hash)?;
         if !path.is_file() {
-            let tmp = dir.join(format!(".{hash}.tmp"));
+            let seq = BLOB_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+            let tmp = dir.join(format!(".{hash}.{}.{seq}.tmp", std::process::id()));
             fs::write(&tmp, bytes).map_err(|err| err.to_string())?;
             fs::rename(&tmp, &path).map_err(|err| err.to_string())?;
         }
@@ -1937,6 +2133,10 @@ impl Store {
             .map_err(|err| err.to_string())?;
         if policy == "replace" {
             tx.execute("DELETE FROM records", [])
+                .map_err(|err| err.to_string())?;
+            tx.execute("DELETE FROM field_rev", [])
+                .map_err(|err| err.to_string())?;
+            tx.execute("DELETE FROM sync_base", [])
                 .map_err(|err| err.to_string())?;
         }
         let mut written = 0usize;
@@ -2322,10 +2522,9 @@ fn put_qty(record: &mut Value, name: &str, qty: Option<(f64, String)>) -> Result
     let object = record.as_object_mut().ok_or("record")?;
     match qty {
         Some((si, text)) => {
-            object.insert(
-                format!("{name}_m").replace("sight_height_m", "sight_height_m"),
-                json!(si),
-            );
+            if matches!(name, "sight_height" | "barrel_length" | "length") {
+                object.insert(format!("{name}_m"), json!(si));
+            }
             object.insert(format!("{name}_si"), json!(si));
             object.insert(format!("{name}_text"), json!(text));
         }
@@ -2774,10 +2973,19 @@ fn pdf_filename(raw: &str) -> Result<String, String> {
     Ok(name)
 }
 
+const MAX_BASE64_INPUT_BYTES: usize = 46 * 1024 * 1024;
+const MAX_BASE64_CLEANED_BYTES: usize = 44_739_244; // ceil(32 MiB / 3) * 4
+
 pub(crate) fn decode_base64(text: &str) -> Result<Vec<u8>, String> {
+    if text.len() > MAX_BASE64_INPUT_BYTES {
+        return Err("the base64 data is too large".into());
+    }
     let cleaned: String = text.chars().filter(|ch| !ch.is_whitespace()).collect();
+    if cleaned.len() > MAX_BASE64_CLEANED_BYTES {
+        return Err("the base64 data is too large".into());
+    }
     if cleaned.len() % 4 != 0 {
-        return Err("the PDF data is not valid".into());
+        return Err("the base64 data is not valid".into());
     }
     let bytes = cleaned.as_bytes();
     let mut out = Vec::with_capacity(cleaned.len() / 4 * 3);
@@ -2786,14 +2994,14 @@ pub(crate) fn decode_base64(text: &str) -> Result<Vec<u8>, String> {
         let chunk = &bytes[index..index + 4];
         let pad = chunk.iter().filter(|byte| **byte == b'=').count();
         if pad > 2 || (pad > 0 && index + 4 != bytes.len()) {
-            return Err("the PDF data is not valid".into());
+            return Err("the base64 data is not valid".into());
         }
         let mut packed = 0u32;
         for (place, byte) in chunk.iter().enumerate() {
             let value = if *byte == b'=' {
                 0
             } else {
-                base64_value(*byte).ok_or("the PDF data is not valid")?
+                base64_value(*byte).ok_or("the base64 data is not valid")?
             };
             packed |= value << (18 - 6 * place);
         }
@@ -3487,6 +3695,163 @@ mod tests {
         older.as_object_mut().unwrap().remove("history");
         let other = temp_store();
         other.import_library(&older, true).unwrap();
+    }
+
+    #[test]
+    fn export_library_strips_group_gps_and_historical_rifle_serials() {
+        let store = temp_store();
+        let rifle = store
+            .save_rifle(&rifle_body("First", "SN-TOP-SECRET"))
+            .unwrap();
+        let rifle_id = rifle["id"].as_str().unwrap().to_string();
+        store
+            .save_rifle(&json!({
+                "id": rifle_id,
+                "label": "Updated",
+                "serial": "SN-UPDATED-SECRET",
+                "sight_height": {"text": "45 mm", "unit": "mm"}
+            }))
+            .unwrap();
+
+        let group_id = store
+            .write_record(
+                "group",
+                &json!({}),
+                json!({
+                    "label": "Range group 1",
+                    "latitude": 59.3294,
+                    "longitude": 18.0686,
+                    "atmosphere": {
+                        "provenance": {
+                            "grid_latitude": 59.33,
+                            "grid_longitude": 18.07
+                        }
+                    }
+                }),
+            )
+            .unwrap();
+        store
+            .write_record(
+                "group",
+                &json!({ "id": group_id }),
+                json!({
+                    "label": "Range group 2",
+                    "latitude": 59.3295,
+                    "longitude": 18.0687
+                }),
+            )
+            .unwrap();
+
+        let stripped = store.export_library_with(false).unwrap();
+        let groups = stripped["groups"].as_array().unwrap();
+        assert_eq!(groups.len(), 1);
+        assert!(groups[0].get("latitude").is_none());
+        assert!(groups[0].get("longitude").is_none());
+
+        let history = stripped["history"].as_array().unwrap();
+        let rifle_hist = history
+            .iter()
+            .find(|item| item["subject_kind"] == "rifle")
+            .unwrap();
+        assert_eq!(rifle_hist["snapshot"]["serial"], "");
+        let group_hist = history
+            .iter()
+            .find(|item| item["subject_kind"] == "group")
+            .unwrap();
+        assert!(group_hist["snapshot"].get("latitude").is_none());
+        assert!(group_hist["snapshot"].get("longitude").is_none());
+        assert!(group_hist["snapshot"]["atmosphere"]["provenance"]
+            .get("grid_latitude")
+            .is_none());
+
+        let with_loc = store.export_library_with(true).unwrap();
+        assert_eq!(with_loc["groups"][0]["latitude"], 59.3295);
+        let with_loc_rifle_hist = with_loc["history"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|item| item["subject_kind"] == "rifle")
+            .unwrap();
+        assert_eq!(with_loc_rifle_hist["snapshot"]["serial"], "");
+    }
+
+    #[test]
+    fn save_profile_and_preferences_validate_before_mutating_and_replace_clears_sync_tables() {
+        let store = temp_store();
+        let id = store.seed_example().unwrap();
+        let bundle = store.profile_bundle(&id).unwrap();
+        let before_atmos = store.live_bodies("atmosphere").unwrap().len();
+        assert!(store
+            .save_profile(&json!({
+                "label": "",
+                "rifle_id": bundle["rifle"]["id"],
+                "scope_id": bundle["scope"]["id"],
+                "load_id": bundle["load"]["id"],
+                "zero_range": {"text": "100 m", "unit": "m"},
+                "zero_offset": {"text": "0 cm", "unit": "cm"},
+                "zero_temperature": {"text": "15 C", "unit": "C"},
+                "zero_pressure": {"text": "1013.25 hPa", "unit": "hPa"},
+                "zero_humidity": "0%",
+                "zero_altitude": {"text": "0 m", "unit": "m"}
+            }))
+            .is_err());
+        assert_eq!(
+            store.live_bodies("atmosphere").unwrap().len(),
+            before_atmos,
+            "failed save_profile must not leave an orphan atmosphere row"
+        );
+
+        assert!(store
+            .set_preferences(&json!({
+                "preset": "us",
+                "weather_latitude": "999"
+            }))
+            .is_err());
+        assert_eq!(
+            store.units().unwrap().preset,
+            "metric",
+            "failed set_preferences must not partially update preset"
+        );
+
+        // Verify replace import clears field_rev and sync_base.
+        store
+            .conn
+            .execute(
+                "INSERT INTO sync_base (id, device_id, revision, updated_at, deleted, suppress)
+                 VALUES ('stale', 'dev', 1, '2026-01-01T00:00:00Z', 0, '')",
+                [],
+            )
+            .unwrap();
+        let field_rev_before: i64 = store
+            .conn
+            .query_row("SELECT COUNT(*) FROM field_rev", [], |row| row.get(0))
+            .unwrap();
+        assert!(field_rev_before > 0);
+        let empty_doc = temp_store().export_library().unwrap();
+        store.import_library(&empty_doc, true).unwrap();
+        let field_rev_after: i64 = store
+            .conn
+            .query_row("SELECT COUNT(*) FROM field_rev", [], |row| row.get(0))
+            .unwrap();
+        let sync_base_after: i64 = store
+            .conn
+            .query_row("SELECT COUNT(*) FROM sync_base", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(field_rev_after, 0);
+        assert_eq!(sync_base_after, 0);
+    }
+
+    #[test]
+    fn decode_base64_rejects_oversized_and_uses_generic_error() {
+        assert_eq!(
+            decode_base64("not!valid").unwrap_err(),
+            "the base64 data is not valid"
+        );
+        let huge = "A".repeat(MAX_BASE64_INPUT_BYTES + 4);
+        assert_eq!(
+            decode_base64(&huge).unwrap_err(),
+            "the base64 data is too large"
+        );
     }
 
     fn base64_std(bytes: &[u8]) -> String {

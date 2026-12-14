@@ -440,10 +440,15 @@ pub fn lead(
     direction_rad: f64,
     reaction_s: f64,
 ) -> Result<Lead> {
-    if range_m <= 0.0 {
+    if !(range_m.is_finite() && range_m > 0.0) {
         return Err(Error::Invalid("lead range must be positive"));
     }
-    if target_speed_mps < 0.0 || reaction_s < 0.0 {
+    if !(target_speed_mps.is_finite()
+        && target_speed_mps >= 0.0
+        && direction_rad.is_finite()
+        && reaction_s.is_finite()
+        && reaction_s >= 0.0)
+    {
         return Err(Error::Invalid(
             "target speed and reaction time cannot be negative",
         ));
@@ -486,11 +491,14 @@ pub fn true_mv(shot: &Shot, range_m: f64, observed_elevation_rad: f64) -> Result
     if shot.zero_range_m.is_none() {
         return Err(Error::Invalid("muzzle-velocity truing needs a zero range"));
     }
-    if range_m <= 0.0 {
+    if !(range_m.is_finite() && range_m > 0.0) {
         return Err(Error::Invalid("the observation range must be positive"));
     }
+    if !observed_elevation_rad.is_finite() {
+        return Err(Error::Invalid("observed elevation must be finite"));
+    }
     let previous = shot.mv_mps;
-    if previous <= 0.0 {
+    if !(previous.is_finite() && previous > 0.0) {
         return Err(Error::Invalid("muzzle velocity must be positive"));
     }
     let mv = root_scale(
@@ -528,9 +536,12 @@ pub fn true_drag(shot: &Shot, observations: &[(f64, f64)], mode: DragMode) -> Re
     if shot.zero_range_m.is_none() {
         return Err(Error::Invalid("drag truing needs a zero range"));
     }
-    for (range, _) in observations {
-        if *range <= 0.0 {
+    for (range, observed) in observations {
+        if !(range.is_finite() && *range > 0.0) {
             return Err(Error::Invalid("an observation range must be positive"));
+        }
+        if !observed.is_finite() {
+            return Err(Error::Invalid("observed elevation must be finite"));
         }
     }
     match mode {
@@ -541,7 +552,7 @@ pub fn true_drag(shot: &Shot, observations: &[(f64, f64)], mode: DragMode) -> Re
 
 /// `observed / advertised`. A factor above 1 means each click moves more than the advertised value.
 pub fn true_tracking(advertised_rad: f64, observed_rad: f64) -> Result<f64> {
-    if advertised_rad.abs() < 1.0e-9 {
+    if !(advertised_rad.is_finite() && observed_rad.is_finite()) || advertised_rad.abs() < 1.0e-9 {
         return Err(Error::Invalid(
             "the dialed angle has to be larger than zero",
         ));
@@ -554,17 +565,27 @@ pub fn true_tracking(advertised_rad: f64, observed_rad: f64) -> Result<f64> {
 }
 
 pub fn recoil(input: RecoilInput) -> Result<Recoil> {
-    if input.rifle_mass_kg <= 0.0 || input.bullet_mass_kg <= 0.0 || input.mv_mps <= 0.0 {
+    if !(input.rifle_mass_kg.is_finite()
+        && input.rifle_mass_kg > 0.0
+        && input.bullet_mass_kg.is_finite()
+        && input.bullet_mass_kg > 0.0
+        && input.mv_mps.is_finite()
+        && input.mv_mps > 0.0)
+    {
         return Err(Error::Invalid(
             "rifle weight, bullet weight, and muzzle velocity must be positive",
         ));
     }
-    if input.charge_mass_kg < 0.0 || input.ejecta_mps < 0.0 {
+    if !(input.charge_mass_kg.is_finite()
+        && input.charge_mass_kg >= 0.0
+        && input.ejecta_mps.is_finite()
+        && input.ejecta_mps >= 0.0)
+    {
         return Err(Error::Invalid(
             "charge weight and ejecta velocity cannot be negative",
         ));
     }
-    if !(0.0..1.0).contains(&input.reduction_fraction) {
+    if !(input.reduction_fraction.is_finite() && (0.0..1.0).contains(&input.reduction_fraction)) {
         return Err(Error::Invalid(
             "the reduction is a fraction from 0 up to, but not including, 1",
         ));
@@ -638,6 +659,14 @@ pub fn powder_coefficient(points: &[(f64, f64)]) -> Result<PowderFit> {
             "a powder-temperature fit needs sessions at two temperatures",
         ));
     }
+    if points
+        .iter()
+        .any(|(x, y)| !(x.is_finite() && y.is_finite()))
+    {
+        return Err(Error::Invalid(
+            "powder-temperature sessions must have finite values",
+        ));
+    }
     let n = points.len() as f64;
     let mean_x = points.iter().map(|point| point.0).sum::<f64>() / n;
     let mean_y = points.iter().map(|point| point.1).sum::<f64>() / n;
@@ -676,7 +705,10 @@ pub fn powder_coefficient(points: &[(f64, f64)]) -> Result<PowderFit> {
 
 /// Vertical path at `mv ± sd` with the bore angle fixed by the nominal zero.
 pub fn vertical_mv_spread_m(shot: &Shot, range_m: f64, sd_mps: f64) -> Result<(f64, f64)> {
-    if sd_mps < 0.0 {
+    if !(range_m.is_finite() && range_m >= 0.0) {
+        return Err(Error::Invalid("range must be finite and non-negative"));
+    }
+    if !(sd_mps.is_finite() && sd_mps >= 0.0) {
         return Err(Error::Invalid("a velocity SD cannot be negative"));
     }
     let zero = solve::solve_zero(shot)?;
@@ -737,9 +769,13 @@ fn fit_bands(shot: &Shot, observations: &[(f64, f64)]) -> Result<DragFit> {
             trial.cd_scales = vec![full_band(scale)];
             solve::solve(&trial, *range)?
         };
-        fitted.push((solved.points[0].mach, scale));
+        let mach = solved.points[0].mach;
+        if !mach.is_finite() {
+            return Err(Error::Invalid("fitted Mach number is not finite"));
+        }
+        fitted.push((mach, scale));
     }
-    fitted.sort_by(|left, right| left.0.partial_cmp(&right.0).unwrap());
+    fitted.sort_by(|left, right| left.0.total_cmp(&right.0));
     let mut pieces = Vec::new();
     for (index, (mach, scale)) in fitted.iter().enumerate() {
         let lo = if index == 0 {
@@ -878,6 +914,9 @@ fn sample_path(shot: &Shot, bore: f64, mut limit: f64) -> Result<Vec<(f64, f64)>
 }
 
 fn apex(samples: &[(f64, f64)]) -> (usize, f64, f64) {
+    if samples.is_empty() {
+        return (0, 0.0, 0.0);
+    }
     let mut index = 0;
     let mut best = f64::NEG_INFINITY;
     for (i, (_, path)) in samples.iter().enumerate() {

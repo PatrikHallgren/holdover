@@ -4,10 +4,24 @@
 //! reads what the phone measured and formats it with the same unit helpers.
 //! Desktop builds report that the sensors are absent.
 
+use std::fs;
+use std::path::{Path, PathBuf};
+
 use holdover_core::format_quantity;
 use serde_json::{json, Value};
 
 use crate::store::UnitSet;
+
+const ALLOWED_SHARE_MIMES: &[&str] = &[
+    "application/pdf",
+    "application/octet-stream",
+    "application/json",
+    "image/png",
+    "image/jpeg",
+    "text/csv",
+    "text/plain",
+    "application/zip",
+];
 
 pub fn present(raw: &Value, units: &UnitSet) -> Value {
     let mut out = raw.clone();
@@ -121,8 +135,36 @@ pub fn prepare(kind: &str) -> Result<Value, String> {
     }
 }
 
-pub fn share_file(path: &str, mime: &str) -> Result<Value, String> {
-    open_target(path, mime)
+pub fn validate_share_request(
+    path: &str,
+    mime: &str,
+    allowed_dirs: &[PathBuf],
+) -> Result<PathBuf, String> {
+    if !ALLOWED_SHARE_MIMES.contains(&mime) {
+        return Err("unsupported-mime".into());
+    }
+    let trimmed = path.trim();
+    if trimmed.is_empty() || trimmed.contains('\0') {
+        return Err("share-path-denied".into());
+    }
+    let canonical =
+        fs::canonicalize(Path::new(trimmed)).map_err(|_| "share-path-denied".to_string())?;
+    if !canonical.is_file() {
+        return Err("share-path-denied".into());
+    }
+    for dir in allowed_dirs {
+        if let Ok(canon_dir) = fs::canonicalize(dir) {
+            if canonical.starts_with(&canon_dir) {
+                return Ok(canonical);
+            }
+        }
+    }
+    Err("share-path-denied".into())
+}
+
+pub fn share_file(path: &str, mime: &str, allowed_dirs: &[PathBuf]) -> Result<Value, String> {
+    let canonical = validate_share_request(path, mime, allowed_dirs)?;
+    open_target(&canonical.display().to_string(), mime)
 }
 
 pub fn open_target(target: &str, mime: &str) -> Result<Value, String> {
@@ -408,5 +450,70 @@ mod tests {
         let shown = present(&json!({ "ok": true, "azimuth_deg": 10.0 }), &UnitSet::us());
         assert!(shown.get("pressure").is_none());
         assert!(shown["azimuth"]["text"].as_str().unwrap().ends_with("deg"));
+    }
+
+    #[test]
+    fn share_validation_enforces_allowed_dirs_and_mimes() {
+        let base = std::env::temp_dir().join(format!(
+            "holdover-share-test-{}-{}",
+            std::process::id(),
+            uuid::Uuid::new_v4()
+        ));
+        let allowed = base.join("exports");
+        let outside = base.join("secret");
+        std::fs::create_dir_all(&allowed).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+
+        let good_file = allowed.join("card.pdf");
+        std::fs::write(&good_file, b"%PDF-1.4\n").unwrap();
+        let secret_file = outside.join("holdover.db");
+        std::fs::write(&secret_file, b"sqlite").unwrap();
+
+        let dirs = vec![allowed.clone()];
+        assert!(super::validate_share_request(
+            &good_file.display().to_string(),
+            "application/pdf",
+            &dirs
+        )
+        .is_ok());
+        assert_eq!(
+            super::validate_share_request(&good_file.display().to_string(), "text/html", &dirs)
+                .unwrap_err(),
+            "unsupported-mime"
+        );
+        assert_eq!(
+            super::validate_share_request(
+                &secret_file.display().to_string(),
+                "application/octet-stream",
+                &dirs
+            )
+            .unwrap_err(),
+            "share-path-denied"
+        );
+        let traversal = allowed.join("../secret/holdover.db");
+        assert_eq!(
+            super::validate_share_request(
+                &traversal.display().to_string(),
+                "application/octet-stream",
+                &dirs
+            )
+            .unwrap_err(),
+            "share-path-denied"
+        );
+        #[cfg(unix)]
+        {
+            let link = allowed.join("escape.pdf");
+            std::os::unix::fs::symlink(&secret_file, &link).unwrap();
+            assert_eq!(
+                super::validate_share_request(
+                    &link.display().to_string(),
+                    "application/pdf",
+                    &dirs
+                )
+                .unwrap_err(),
+                "share-path-denied"
+            );
+        }
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

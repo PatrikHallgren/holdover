@@ -19,6 +19,9 @@ impl Spline {
         if x.len() != y.len() || x.len() < 2 {
             return Err(Error::Invalid("a drag curve needs at least two points"));
         }
+        if !x.iter().all(|v| v.is_finite()) || !y.iter().all(|v| v.is_finite()) {
+            return Err(Error::Invalid("drag-curve values must be finite"));
+        }
         for i in 1..x.len() {
             if x[i] <= x[i - 1] {
                 return Err(Error::Invalid("drag-curve Mach values must increase"));
@@ -30,6 +33,9 @@ impl Spline {
 
     /// Value at `x`. The boolean is true when `x` was outside the knots.
     pub fn eval_clamped(&self, x: f64) -> (f64, bool) {
+        if !x.is_finite() {
+            return (self.y[0], true);
+        }
         if x <= self.x[0] {
             return (self.y[0], x < self.x[0]);
         }
@@ -129,5 +135,15 @@ mod tests {
         let (lo, clamped) = s.eval_clamped(-1.0);
         assert!(clamped);
         assert!(lo.abs() < 1e-15);
+    }
+
+    #[test]
+    fn rejects_non_finite_knots_and_clamps_nan_eval() {
+        assert!(Spline::new(vec![0.0, f64::NAN], vec![0.0, 1.0]).is_err());
+        assert!(Spline::new(vec![0.0, 1.0], vec![0.0, f64::INFINITY]).is_err());
+        let s = Spline::new(vec![0.0, 1.0], vec![0.25, 0.5]).unwrap();
+        let (val, clamped) = s.eval_clamped(f64::NAN);
+        assert!(clamped);
+        assert!((val - 0.25).abs() < 1e-15);
     }
 }

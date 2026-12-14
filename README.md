@@ -1,6 +1,6 @@
 # Holdover
 
-Holdover is a personal, non-commercial, local-first ballistic calculator for the Omarchy 4 ("Quattro", 4.0.x) Linux desktop, with an Android companion that sideloads as an APK. Nothing here phones home, and nothing here is a substitute for live fire.
+Holdover is a personal, non-commercial, local-first ballistic calculator for the Omarchy 4 ("Quattro", 4.0.x) Linux desktop, with an Android companion that sideloads as an APK. No telemetry or analytics; the only network activity is optional, user-triggered Open-Meteo weather lookups and local/Tailscale peer sync. Nothing here is a substitute for live fire.
 
 > All values are predictions from a mathematical model and your inputs. Confirm with live fire before relying on them. You are responsible for safe and lawful shooting.
 

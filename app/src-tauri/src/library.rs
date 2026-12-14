@@ -3,6 +3,8 @@
 //! There is no importer for another application or device. A file that is not
 //! this schema is refused before any row is written.
 
+use std::collections::HashSet;
+
 use serde_json::{json, Map, Value};
 
 pub const SCHEMA_VERSION: i64 = 1;
@@ -203,7 +205,7 @@ pub fn validate_document(doc: &Value) -> Result<(), String> {
             }
         }
     }
-    let mut seen = Vec::new();
+    let mut seen = HashSet::new();
     for (key, _) in RECORD_SECTIONS {
         let Some(items) = doc.get(*key).and_then(|v| v.as_array()) else {
             continue;
@@ -227,10 +229,9 @@ pub fn validate_document(doc: &Value) -> Result<(), String> {
             {
                 return Err("bad-row".into());
             }
-            if seen.iter().any(|existing: &String| existing == id) {
+            if !seen.insert(id.to_string()) {
                 return Err(format!("duplicate:{id}"));
             }
-            seen.push(id.to_string());
         }
     }
     if let Some(settings) = doc.get("settings") {

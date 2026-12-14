@@ -4,6 +4,8 @@
 //! convergence check. Samples land on a requested slant range by cubic Hermite
 //! interpolation inside the crossing step.
 
+use std::cell::Cell;
+
 use crate::atmosphere::AirState;
 use crate::constants::EARTH_OMEGA;
 use crate::drag::PreparedDrag;
@@ -102,6 +104,7 @@ struct Ctx<'a> {
     latitude_rad: f64,
     azimuth_rad: f64,
     frame: Frame,
+    drag_clamped: Cell<bool>,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -118,15 +121,21 @@ pub(crate) fn fly(
     mut ranges: Vec<f64>,
     stepper: Stepper,
 ) -> Result<Flight> {
-    if muzzle_mps <= 0.0 {
+    if !(muzzle_mps.is_finite() && muzzle_mps > 0.0) {
         return Err(Error::Invalid("muzzle velocity must be positive"));
     }
-    ranges.sort_by(|a, b| a.partial_cmp(b).unwrap());
+    if !gravity.is_finite() || gravity < 0.0 {
+        return Err(Error::Invalid("gravity must be finite and non-negative"));
+    }
+    if !wind.iter().all(|v| v.is_finite()) {
+        return Err(Error::Invalid("wind must be finite"));
+    }
     for range in &ranges {
-        if *range < 0.0 {
+        if !range.is_finite() || *range < 0.0 {
             return Err(Error::Invalid("range must be zero or positive"));
         }
     }
+    ranges.sort_by(|a, b| a.total_cmp(b));
     let ctx = Ctx {
         drag,
         air,
@@ -136,6 +145,7 @@ pub(crate) fn fly(
         latitude_rad,
         azimuth_rad,
         frame,
+        drag_clamped: Cell::new(false),
     };
     let mut y = [
         0.0,
@@ -147,14 +157,16 @@ pub(crate) fn fly(
     ];
     let mut deriv = acceleration_state(&ctx, &y);
     let mut t = 0.0;
-    let mut samples = Vec::new();
+    let mut samples = Vec::with_capacity(ranges.len());
     let mut drag_clamped = false;
     let mut transonic_range_m = None;
     let mut mach_prev = mach_of(&ctx, &y);
+    let mut next = 0usize;
 
-    while ranges.first().copied().unwrap_or(1.0) <= 1.0e-9 {
-        ranges.remove(0);
-        let (sample, clamped) = sample_at(&ctx, 0.0, &y, ranges_placeholder(0.0));
+    while next < ranges.len() && ranges[next] <= 1.0e-9 {
+        let range = ranges[next];
+        next += 1;
+        let (sample, clamped) = sample_at(&ctx, 0.0, &y, ranges_placeholder(range));
         drag_clamped |= clamped;
         samples.push(sample);
     }
@@ -164,17 +176,17 @@ pub(crate) fn fly(
         Stepper::Rk4 { dt } => dt,
     };
     let mut steps = 0usize;
-    while !ranges.is_empty() {
+    while next < ranges.len() {
         steps += 1;
         if steps > 200_000 {
             return Err(Error::RangeNotReached {
-                requested_m: ranges[0],
+                requested_m: ranges[next],
                 reached_m: along(&ctx.frame, &y),
             });
         }
         if t > 90.0 || speed(&y) < 20.0 {
             return Err(Error::RangeNotReached {
-                requested_m: ranges[0],
+                requested_m: ranges[next],
                 reached_m: along(&ctx.frame, &y),
             });
         }
@@ -199,11 +211,12 @@ pub(crate) fn fly(
         }
         let a0 = along(&ctx.frame, &y);
         let a1 = along(&ctx.frame, &y1);
-        while let Some(&range) = ranges.first() {
+        while next < ranges.len() {
+            let range = ranges[next];
             if a1 + 1.0e-8 < range {
                 break;
             }
-            ranges.remove(0);
+            next += 1;
             let s = find_fraction(&y, &deriv, &y1, &deriv1, h_used, |state| {
                 along(&ctx.frame, state) - range
             });
@@ -223,6 +236,7 @@ pub(crate) fn fly(
         h = h_next;
         mach_prev = mach1;
     }
+    drag_clamped |= ctx.drag_clamped.get();
     Ok(Flight {
         samples,
         transonic_range_m,
@@ -422,7 +436,10 @@ fn acceleration(ctx: &Ctx<'_>, y: &[f64; 6]) -> [f64; 3] {
     let airspeed = norm(rel);
     let sound = ctx.air.speed_of_sound_mps.max(1.0);
     let mach = airspeed / sound;
-    let (k, _) = ctx.drag.k(mach, airspeed, ctx.air.density_kg_m3);
+    let (k, clamped) = ctx.drag.k(mach, airspeed, ctx.air.density_kg_m3);
+    if clamped {
+        ctx.drag_clamped.set(true);
+    }
     let mut a = [
         -k * airspeed * rel[0],
         -k * airspeed * rel[1] - ctx.gravity,

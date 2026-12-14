@@ -980,6 +980,69 @@ fn a_dead_address_does_not_block_the_address_that_is_listening() {
     assert_eq!(phone.name, "Pocket");
 }
 
+#[test]
+fn rejected_pairing_consumes_the_offer_token() {
+    let desk = new_identity("desk", "Bench").unwrap();
+    let phone = new_identity("phone", "Pocket").unwrap();
+    let now = unix_now();
+    let (mut wait, offer) = PairWait::start(desk, vec!["127.0.0.1".into()], now).unwrap();
+
+    let phone1 = phone.clone();
+    let offer1 = offer.clone();
+    let client1 = thread::spawn(move || join_pair(&phone1, &offer1, now, Duration::from_secs(5)));
+    let pending = wait.next(now, Duration::from_secs(5)).unwrap();
+    pending.reject().unwrap();
+    assert_eq!(client1.join().unwrap().unwrap_err().code, "pair-denied");
+
+    // Reusing the rejected token must fail with pair-replayed instead of re-prompting.
+    let phone2 = phone;
+    let offer2 = offer;
+    let client2 = thread::spawn(move || join_pair(&phone2, &offer2, now, Duration::from_secs(5)));
+    let err = wait.next(now, Duration::from_secs(5)).unwrap_err();
+    assert_eq!(err.code, "pair-replayed");
+    assert_eq!(client2.join().unwrap().unwrap_err().code, "pair-replayed");
+}
+
+#[test]
+fn empty_peer_name_is_rejected_during_pairing() {
+    let desk = new_identity("desk", "Bench").unwrap();
+    let phone = new_identity("phone", "   ").unwrap();
+    let now = unix_now();
+    let (mut wait, offer) = PairWait::start(desk, vec!["127.0.0.1".into()], now).unwrap();
+    let offer_c = offer.clone();
+    let client = thread::spawn(move || join_pair(&phone, &offer_c, now, Duration::from_secs(5)));
+    let err = wait.next(now, Duration::from_secs(5)).unwrap_err();
+    assert_eq!(err.code, "pair-invalid");
+    assert_eq!(client.join().unwrap().unwrap_err().code, "pair-invalid");
+}
+
+#[test]
+fn large_multi_chunk_attachment_syncs_cleanly() {
+    let desk_key = new_identity("desk", "Bench").unwrap();
+    let phone_key = new_identity("phone", "Pocket").unwrap();
+    let desk = Mem::new("desk");
+    let mut phone = Mem::new("phone");
+
+    // 5 MiB PDF forces multiple 4 MiB blob chunks.
+    let mut big_pdf = b"%PDF-1.4\n".to_vec();
+    big_pdf.resize(5 * 1024 * 1024, b'A');
+    let hash = hex_encode(&Sha256::digest(&big_pdf));
+    phone.blobs.insert(hash.clone(), big_pdf.clone());
+    let mut doc = rifle(
+        "doc-1",
+        "phone",
+        1,
+        "2026-11-01T00:00:04.000Z",
+        json!({"title": "Big manual", "file": {"sha256": hash}}),
+        &[("title", "phone", 1, "2026-11-01T00:00:04.000Z")],
+    );
+    doc.record.kind = "document".into();
+    phone.records.push(doc);
+
+    let (desk, _phone) = exchange(desk, phone, &desk_key, &phone_key, |_| Ok(BTreeMap::new()));
+    assert_eq!(desk.blobs.get(&hash), Some(&big_pdf));
+}
+
 fn hex_encode(bytes: &[u8]) -> String {
     const HEX: &[u8; 16] = b"0123456789abcdef";
     let mut out = String::with_capacity(bytes.len() * 2);

@@ -9,6 +9,20 @@ use exif::{In, Reader, Tag};
 use image::DynamicImage;
 
 const MAX_BYTES: usize = 32 * 1024 * 1024;
+const MAX_IMAGE_DIMENSION: u32 = 12_000;
+const MAX_DECODE_ALLOC: u64 = 256 * 1024 * 1024;
+
+fn decode_image_limited(bytes: &[u8]) -> Result<DynamicImage, String> {
+    let mut reader = image::ImageReader::new(Cursor::new(bytes))
+        .with_guessed_format()
+        .map_err(|_| "photo-decode".to_string())?;
+    let mut limits = image::Limits::default();
+    limits.max_image_width = Some(MAX_IMAGE_DIMENSION);
+    limits.max_image_height = Some(MAX_IMAGE_DIMENSION);
+    limits.max_alloc = Some(MAX_DECODE_ALLOC);
+    reader.limits(limits);
+    reader.decode().map_err(|_| "photo-decode".to_string())
+}
 
 #[derive(Debug)]
 pub struct PreparedPhoto {
@@ -29,7 +43,7 @@ pub fn prepare_photo(bytes: &[u8], filename: &str) -> Result<PreparedPhoto, Stri
     }
     classify(bytes)?;
     let located = read_location(bytes);
-    let decoded = image::load_from_memory(bytes).map_err(|_| "photo-decode".to_string())?;
+    let decoded = decode_image_limited(bytes)?;
     let oriented = orient(decoded, read_orientation(bytes));
     let width = oriented.width();
     let height = oriented.height();
@@ -54,7 +68,7 @@ pub fn prepare_photo(bytes: &[u8], filename: &str) -> Result<PreparedPhoto, Stri
 }
 
 pub fn raster_from_bytes(bytes: &[u8]) -> Result<holdover_core::Raster, String> {
-    let image = image::load_from_memory(bytes).map_err(|_| "photo-decode".to_string())?;
+    let image = decode_image_limited(bytes)?;
     let gray = image.to_luma8();
     Ok(holdover_core::Raster {
         width: gray.width(),
@@ -251,5 +265,20 @@ mod tests {
         assert_eq!(prepared.width, 3);
         assert_eq!(prepared.height, 2);
         assert!(prepared.png.starts_with(b"\x89PNG\r\n\x1a\n"));
+    }
+
+    #[test]
+    fn oversized_image_dimensions_are_refused_before_allocating() {
+        // Minimal PNG header declaring 20000x20000 dimensions.
+        let mut png = Vec::new();
+        png.extend_from_slice(b"\x89PNG\r\n\x1a\n");
+        png.extend_from_slice(&13u32.to_be_bytes());
+        png.extend_from_slice(b"IHDR");
+        png.extend_from_slice(&20_000u32.to_be_bytes());
+        png.extend_from_slice(&20_000u32.to_be_bytes());
+        png.extend_from_slice(&[8, 2, 0, 0, 0]);
+        png.extend_from_slice(&[0u8; 4]);
+        assert_eq!(prepare_photo(&png, "bomb.png").unwrap_err(), "photo-decode");
+        assert_eq!(raster_from_bytes(&png).unwrap_err(), "photo-decode");
     }
 }

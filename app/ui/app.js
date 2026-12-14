@@ -133,6 +133,12 @@ let compareError = "";
 let compareTimer = 0;
 let docId = "";
 let docNotice = "";
+let solveSeq = 0;
+let compareSeq = 0;
+let chartSeq = 0;
+let impactSeq = 0;
+let reticleSeq = 0;
+let groupSeq = 0;
 const DASH = ["none", "7 4", "2 3", "9 3 2 3", "12 4", "1 3"];
 
 function t(key) {
@@ -236,6 +242,18 @@ async function refresh() {
 
 function render() {
   window.clearInterval(weatherTimer);
+  if (lanTimer && (page !== "sync" || syncTab !== "phone")) {
+    window.clearInterval(lanTimer);
+    lanTimer = 0;
+  }
+  if (chartObserver && page !== "charts") {
+    chartObserver.disconnect();
+    chartObserver = null;
+  }
+  if (groupObserver && page !== "groups") {
+    groupObserver.disconnect();
+    groupObserver = null;
+  }
   const app = document.getElementById("app");
   const onboarded = boot.settings.onboarded;
   document.body.classList.add("ho");
@@ -347,7 +365,7 @@ function frame(opts) {
 function overlays() {
   return `<div id="palette" class="ho-scrim${paletteOpen ? "" : " hidden"}" role="dialog" aria-modal="true" aria-label="${esc(t("commands"))}"></div>
     <div id="units-pop" class="ho-scrim${unitsOpen ? "" : " hidden"}" role="dialog" aria-modal="true" aria-label="${esc(t("units-button"))}">
-      <div class="ho-dialog"><header><h2>${esc(t("settings-units"))}</h2></header><div class="body">${unitsPopover()}</div></div>
+      <div class="ho-dialog"><header><h2>${esc(t("settings-units"))}</h2><button type="button" class="ho-btn ghost" id="units-close" aria-label="${esc(t("palette-close"))}">×</button></header><div class="body">${unitsPopover()}</div></div>
     </div>`;
 }
 
@@ -366,7 +384,7 @@ function unitsPopover(includeApply = true) {
     ${row("mass", "custom-mass", CYCLES.mass)}
     ${row("energy", "custom-energy", CYCLES.energy)}
     ${row("angular", "custom-angular", ANGULAR)}
-    ${includeApply ? `<button type="button" class="ho-btn primary" id="units-apply">${esc(t("apply"))}</button>` : ""}
+    ${includeApply ? `<div class="btnrow wide"><button type="button" class="ho-btn primary" id="units-apply">${esc(t("apply"))}</button><button type="button" class="ho-btn ghost" id="units-cancel">${esc(t("palette-close"))}</button></div>` : ""}
   </div>`;
 }
 
@@ -599,14 +617,34 @@ async function useWeather(pressureUsed) {
     pressure_used: pressureUsed,
     place_name: boot.settings.weather_place || "",
   });
-  boot = await call("apply_weather", { body });
-  render();
+  try {
+    boot = await call("apply_weather", { body });
+    render();
+  } catch (error) {
+    weatherKind = "offline";
+    weatherMessage = errorText(error);
+    const status = document.getElementById("weather-status");
+    if (status) {
+      status.className = "weather-error";
+      status.textContent = weatherMessage;
+    }
+  }
 }
 
 async function useWind() {
   if (!weatherOffer || weatherOffer.wind_speed_mps == null) return;
-  boot = await call("apply_weather", { body: { accept_wind: true, wind_speed_mps: weatherOffer.wind_speed_mps } });
-  render();
+  try {
+    boot = await call("apply_weather", { body: { accept_wind: true, wind_speed_mps: weatherOffer.wind_speed_mps } });
+    render();
+  } catch (error) {
+    weatherKind = "offline";
+    weatherMessage = errorText(error);
+    const status = document.getElementById("weather-status");
+    if (status) {
+      status.className = "weather-error";
+      status.textContent = weatherMessage;
+    }
+  }
 }
 
 function bindWeather() {
@@ -1450,8 +1488,9 @@ function cardTable(data) {
   }).join("");
   const barMm = Number(data.scale_bar_mm);
   const barLabel = esc(data.scale_bar_label || "");
+  const barClass = barMm >= 100 ? "scale-bar-100" : "scale-bar-50";
   const bar = barMm
-    ? `<div class="scale-bar scale-bar-screen" style="width:${barMm}mm" aria-hidden="true"><span>${barLabel}</span></div>
+    ? `<div class="scale-bar scale-bar-screen ${barClass}" aria-hidden="true"><span>${barLabel}</span></div>
        <p class="ho-hint">${barLabel}</p>`
     : "";
   return `<section class="ho-card flush">
@@ -1871,14 +1910,41 @@ function bindShell() {
       fillPalette();
     });
   });
+  const closeUnits = () => {
+    unitsOpen = false;
+    render();
+  };
+  const unitsClose = document.getElementById("units-close");
+  if (unitsClose) unitsClose.addEventListener("click", closeUnits);
+  const unitsCancel = document.getElementById("units-cancel");
+  if (unitsCancel) unitsCancel.addEventListener("click", closeUnits);
+  const unitsPop = document.getElementById("units-pop");
+  if (unitsPop) {
+    unitsPop.addEventListener("click", (event) => {
+      if (event.target === unitsPop) closeUnits();
+    });
+  }
+  const palettePop = document.getElementById("palette");
+  if (palettePop) {
+    palettePop.addEventListener("click", (event) => {
+      if (event.target === palettePop) {
+        paletteOpen = false;
+        render();
+      }
+    });
+  }
   const apply = document.getElementById("units-apply");
   if (apply) {
     apply.addEventListener("click", async () => {
-      const custom = {};
-      document.querySelectorAll("#units-pop [data-unit-key]").forEach((select) => { custom[select.dataset.unitKey] = select.value; });
-      boot = await call("set_preferences", { body: { preset: "custom", units: custom, angular: custom.angular, appearance: boot.settings.appearance, large_text: boot.settings.large_text, reduced_motion: boot.settings.reduced_motion, card_pinned: boot.settings.card_pinned } });
-      unitsOpen = false;
-      render();
+      try {
+        const custom = {};
+        document.querySelectorAll("#units-pop [data-unit-key]").forEach((select) => { custom[select.dataset.unitKey] = select.value; });
+        boot = await call("set_preferences", { body: { preset: "custom", units: custom, angular: custom.angular, appearance: boot.settings.appearance, large_text: boot.settings.large_text, reduced_motion: boot.settings.reduced_motion, card_pinned: boot.settings.card_pinned } });
+        unitsOpen = false;
+        render();
+      } catch (error) {
+        console.error(error);
+      }
     });
   }
   bindRoving("[data-preset], [data-angular], [data-appearance], [data-example], [data-onboard]");
@@ -1929,7 +1995,8 @@ function wireSteppers(root) {
     parse: parseLocal,
     format: formatLocal,
     settings: stepSettings,
-    changed(input) {
+    changed(input, meta) {
+        const typed = !!(meta && meta.typed);
         input.dataset.dirty = "1";
         if (input.id === "target_speed") {
           moving.open = true;
@@ -1943,6 +2010,8 @@ function wireSteppers(root) {
         if (input.id === "pbr-zero") pbrZeroText = input.value;
         if (input.closest(".ho-field")) markInvalid(input, fieldIsInvalid(input));
         showPreview(input);
+        if (page === "reticle") scheduleReticle();
+        if (typed) return;
         if (page === "solve") {
           if (input.id === "temperature" || input.id === "pressure" || input.id === "altitude" || input.id === "humidity") noteAirEdit();
           scheduleSolve(0);
@@ -1952,7 +2021,6 @@ function wireSteppers(root) {
           scheduleCompare(0);
         }
         if (page === "groups") scheduleGroup(0);
-        if (page === "reticle") scheduleReticle();
         if (input.id === "range-step" || input.id === "wind-step") saveSteps();
     },
   });
@@ -2261,19 +2329,24 @@ async function buildChart() {
   body.to = { text: "1000 m", unit: "m" };
   body.step = { text: "50 m", unit: "m" };
   const host = document.getElementById("chart-body");
+  if (!host) return;
+  const seq = ++chartSeq;
   if (!ids.length) {
     chartData = null;
     host.innerHTML = (boot.equipment.profiles || []).length ? `<p class="ho-hint">${esc(t("chart-empty"))}</p>` : emptyCta("chart-empty");
     return;
   }
   try {
-    chartData = await call("chart", { body });
+    const nextData = await call("chart", { body });
+    if (seq !== chartSeq || page !== "charts") return;
+    chartData = nextData;
     chartCursor = 0;
     chartPaintWidth = 0;
     host.dataset.limit = checked.length > 6 ? "1" : "";
     paintCharts();
     await buildImpact(ids);
   } catch (error) {
+    if (seq !== chartSeq || page !== "charts") return;
     host.innerHTML = `<p class="error">${esc(error)}</p>`;
   }
 }
@@ -2298,7 +2371,7 @@ function paintCharts(force) {
 
 function legendItems() {
   const series = (chartData.series || []).map((item, index) =>
-    `<span><i class="swatch" style="border-color:var(--chart-${index % 6})"></i>${esc(item.label)}</span>`).join("");
+    `<span><i class="swatch swatch-${index % 6}"></i>${esc(item.label)}</span>`).join("");
   const shade = chartData && chartData.transonic != null && chartData.transonic !== ""
     ? `<span><i class="swatch transonic-swatch" title="${esc(t("chart-transonic"))}"></i>${esc(t("chart-transonic"))}</span>`
     : "";
@@ -2598,7 +2671,9 @@ async function deleteEquipment() {
     boot = await call("bootstrap");
     render();
   } catch (error) {
-    document.getElementById("equip-msg").textContent = String(error);
+    const msg = document.getElementById("equip-msg");
+    if (msg) msg.textContent = String(error);
+    else console.error(error);
   }
 }
 
@@ -2638,7 +2713,11 @@ async function saveSteps() {
   const rangeText = `${range.value} ${range.dataset.unit || "m"}`.trim();
   const windText = `${wind.value} ${wind.dataset.unit || "mps"}`.trim();
   if (!rangeText || !windText) return;
-  boot = await call("set_preferences", { body: preferencesBody({ range_step: rangeText, wind_step: windText }) });
+  try {
+    boot = await call("set_preferences", { body: preferencesBody({ range_step: rangeText, wind_step: windText }) });
+  } catch (error) {
+    console.error(error);
+  }
 }
 
 async function saveSettingsUnits() {
@@ -2646,8 +2725,12 @@ async function saveSettingsUnits() {
   document.querySelectorAll("#settings-units [data-settings-unit]").forEach((select) => {
     custom[select.dataset.settingsUnit] = select.value;
   });
-  boot = await call("set_preferences", { body: preferencesBody({ preset: "custom", units: custom, angular: custom.angular }) });
-  render();
+  try {
+    boot = await call("set_preferences", { body: preferencesBody({ preset: "custom", units: custom, angular: custom.angular }) });
+    render();
+  } catch (error) {
+    console.error(error);
+  }
 }
 
 function bindSettings() {
@@ -2706,9 +2789,16 @@ function includeLocation() {
 
 async function saveLibrary(format) {
   const command = format === "csv" ? "export_library_csv" : "export_library";
-  const result = await call(command, { includeLocation: includeLocation() });
-  document.getElementById("backup-path").textContent = `${t("backup-wrote")} ${result.path}`;
-  document.getElementById("backup-json").textContent = format === "csv" ? result.csv : JSON.stringify(result.document, null, 2);
+  const pathNode = document.getElementById("backup-path");
+  const jsonNode = document.getElementById("backup-json");
+  try {
+    const result = await call(command, { includeLocation: includeLocation() });
+    if (pathNode) pathNode.textContent = `${t("backup-wrote")} ${result.path}`;
+    if (jsonNode) jsonNode.textContent = format === "csv" ? result.csv : JSON.stringify(result.document, null, 2);
+  } catch (error) {
+    if (pathNode) pathNode.textContent = String(error);
+    else console.error(error);
+  }
 }
 
 async function previewLibraryFile(event) {
@@ -2817,7 +2907,7 @@ function syncFilterButton(id) {
   const count = id === "all" ? rows.length : (counts[id] || 0);
   const on = syncFilter === id;
   const label = id === "all" ? t("sync-filter-all") : t("sync-status-" + id);
-  return `<button type="button" class="ho-btn" role="tab" data-sync-filter="${id}" aria-selected="${on}" tabindex="${on ? 0 : -1}">${esc(label)} <span class="ho-badge">${count}</span></button>`;
+  return `<button type="button" class="ho-btn" role="tab" data-sync-filter="${id}" aria-selected="${on}" tabindex="${on ? 0 : -1}">${esc(label)} <span class="ho-badge">${esc(count)}</span></button>`;
 }
 
 function syncFilteredRows(rows) {
@@ -3161,7 +3251,7 @@ function lanPairCard(view, nowSec) {
   }
   if (!url && !svg) return "";
   const picture = svg
-    ? `<div class="ho-qr" role="img" aria-label="${esc(t("lan-qr"))}">${svg}</div>`
+    ? `<div class="ho-qr"><img class="pair-qr-img" src="data:image/svg+xml;charset=utf-8,${encodeURIComponent(svg)}" alt="${esc(t("lan-qr"))}" /></div>`
     : `<p class="error" role="alert">${esc(t("lan-qr-failed"))}</p>`;
   const alert = failure ? `<p class="error" role="alert">${esc(failure)}</p>` : "";
   const expiry = expires
@@ -3387,9 +3477,11 @@ function bindLan() {
 }
 
 async function pollLan() {
-  if (page !== "sync" || syncTab !== "phone") return;
+  if (page !== "sync" || syncTab !== "phone" || pollLan._busy) return;
+  pollLan._busy = true;
   try {
     const next = await call("lan_status");
+    if (page !== "sync" || syncTab !== "phone") return;
     const stamp = JSON.stringify(next);
     if (stamp === lanStamp) return;
     lanStamp = stamp;
@@ -3398,9 +3490,12 @@ async function pollLan() {
     if (!lanName) lanName = next.name || "";
     render();
   } catch (error) {
+    if (page !== "sync" || syncTab !== "phone") return;
     lanHold = { kind: "code", token: "disconnected" };
     lan = Object.assign({}, lan || {}, { mode: "idle", code: "disconnected", message: "" });
     render();
+  } finally {
+    pollLan._busy = false;
   }
 }
 
@@ -3482,8 +3577,12 @@ async function setPreset(preset) {
   const body = preferencesBody({ preset });
   body.units = Object.assign({}, boot.settings.units);
   if (preset !== "custom") delete body.angular;
-  boot = await call("set_preferences", { body });
-  render();
+  try {
+    boot = await call("set_preferences", { body });
+    render();
+  } catch (error) {
+    console.error(error);
+  }
 }
 
 function cycleChip(chip) {
@@ -3654,6 +3753,7 @@ async function runSolve() {
     paintSolve();
     return;
   }
+  const seq = ++solveSeq;
   try {
     const body = solveBody();
     if (!body.profile_id) {
@@ -3662,7 +3762,9 @@ async function runSolve() {
       paintSolve();
       return;
     }
-    lastSolve = await call("solve", { body });
+    const solved = await call("solve", { body });
+    if (seq !== solveSeq || page !== "solve") return;
+    lastSolve = solved;
     stale = false;
     solveError = "";
     rememberGood();
@@ -3671,6 +3773,7 @@ async function runSolve() {
     paintLeadFace();
     paintSolve();
   } catch (err) {
+    if (seq !== solveSeq || page !== "solve") return;
     stale = true;
     solveError = `${t("last-valid")} ${err}`;
     paintSolve();
@@ -3793,9 +3896,13 @@ function focusId(id) {
 }
 
 async function setAngular(angular) {
-  boot = await call("set_preferences", { body: preferencesBody({ angular }) });
-  if (lastSolve) lastSolve.angular = angular;
-  scheduleSolve(0);
+  try {
+    boot = await call("set_preferences", { body: preferencesBody({ angular }) });
+    if (lastSolve) lastSolve.angular = angular;
+    scheduleSolve(0);
+  } catch (error) {
+    console.error(error);
+  }
 }
 
 async function cycleAngular() {
@@ -3980,15 +4087,10 @@ function activeProfile() {
 
 function applyCardPage(data) {
   if (!data || !data.page) return;
-  let style = document.getElementById("card-page-style");
-  if (!style) {
-    style = document.createElement("style");
-    style.id = "card-page-style";
-    document.head.appendChild(style);
-  }
-  const width = Number(data.page.width_mm);
-  const height = Number(data.page.height_mm);
-  style.textContent = data.print_css || `@media print { @page { size: ${width}mm ${height}mm; margin: 10mm; } }`;
+  const allowed = new Set(["compact", "a6", "a5", "a4", "letter"]);
+  const id = String(data.page.id || "").toLowerCase();
+  if (allowed.has(id)) document.documentElement.dataset.cardPage = id;
+  else delete document.documentElement.dataset.cardPage;
 }
 
 function downloadText(name, text, type) {
@@ -4004,9 +4106,36 @@ function downloadText(name, text, type) {
 function downloadSvg(name) {
   const host = document.getElementById("chart-body") || document.getElementById("impact-body");
   if (!host) return;
-  const clone = host.cloneNode(true);
-  clone.querySelectorAll(".noprint").forEach((node) => node.remove());
-  downloadText(name, `<svg xmlns="http://www.w3.org/2000/svg">${clone.innerHTML}</svg>`, "image/svg+xml");
+  const svgs = [...host.querySelectorAll("svg")];
+  if (!svgs.length) return;
+  const serializer = new XMLSerializer();
+  if (svgs.length === 1) {
+    const clone = svgs[0].cloneNode(true);
+    clone.setAttribute("xmlns", "http://www.w3.org/2000/svg");
+    downloadText(name, serializer.serializeToString(clone), "image/svg+xml");
+    return;
+  }
+  let y = 0;
+  let maxW = 0;
+  const parts = svgs.map((node) => {
+    const box = node.viewBox && node.viewBox.baseVal;
+    const w = (box && box.width) || node.clientWidth || 640;
+    const h = (box && box.height) || node.clientHeight || 286;
+    maxW = Math.max(maxW, w);
+    const clone = node.cloneNode(true);
+    clone.setAttribute("x", "0");
+    clone.setAttribute("y", String(y));
+    clone.setAttribute("width", String(w));
+    clone.setAttribute("height", String(h));
+    y += h + 16;
+    return serializer.serializeToString(clone);
+  });
+  const totalH = Math.max(1, y - 16);
+  downloadText(
+    name,
+    `<svg xmlns="http://www.w3.org/2000/svg" width="${maxW}" height="${totalH}" viewBox="0 0 ${maxW} ${totalH}">${parts.join("")}</svg>`,
+    "image/svg+xml",
+  );
 }
 
 function downloadPng(name, selector) {
@@ -4035,20 +4164,24 @@ function downloadPng(name, selector) {
 }
 
 function chartCsv() {
+  const csvCell = (value) => {
+    const text = value == null ? "" : String(value);
+    return /[",\r\n]/.test(text) ? `"${text.replace(/"/g, '""')}"` : text;
+  };
   const series = chartData.series || [];
   const header = ["Range"];
   series.forEach((item) => {
     ["path", "windage", "velocity", "energy", "tof", "mach"].forEach((key) => header.push(`${item.label} ${key}`));
   });
   const count = series[0] && series[0].points ? series[0].points.length : 0;
-  const lines = [header.join(",")];
+  const lines = [header.map(csvCell).join(",")];
   for (let index = 0; index < count; index += 1) {
     const cells = [series[0].points[index].range];
     series.forEach((item) => {
       const point = item.points[index] || {};
       cells.push(point.path, point.windage, point.velocity, point.energy, point.tof, point.mach);
     });
-    lines.push(cells.join(","));
+    lines.push(cells.map(csvCell).join(","));
   }
   return lines.join("\n");
 }
@@ -4056,6 +4189,7 @@ function chartCsv() {
 async function buildImpact(ids) {
   const host = document.getElementById("impact-body");
   if (!host) return;
+  const seq = ++impactSeq;
   try {
     const body = solveBody();
     body.profile_ids = ids;
@@ -4071,9 +4205,12 @@ async function buildImpact(ids) {
     const groupPick = document.getElementById("impact-group");
     if (groupPick) impactGroupId = groupPick.value;
     if (impactGroupId) body.group_id = impactGroupId;
-    impactData = await call("impact", { body });
+    const nextImpact = await call("impact", { body });
+    if (seq !== impactSeq || page !== "charts") return;
+    impactData = nextImpact;
     host.innerHTML = impactView(impactData);
   } catch (error) {
+    if (seq !== impactSeq || page !== "charts") return;
     host.innerHTML = `<p class="error">${esc(error)}</p>`;
   }
 }
@@ -4893,7 +5030,7 @@ async function runRecoil() {
       reduction: Number(String(form.reduction).replace(",", ".")) || 0,
     } });
     const host = document.getElementById("recoil-result");
-    if (host) host.innerHTML = recoilHtml().includes("unused") ? "" : `<p>${esc(t("recoil-velocity"))} ${esc(recoilResult.velocity_display)} ${esc(shownUnit(recoilResult.velocity_unit))} · ${esc(t("energy"))} ${esc(recoilResult.energy_display)} ${esc(recoilResult.energy_unit)}</p><p>${esc(recoilResult.convention || "")}</p>${recoilResult.reduction_is_estimate ? `<p class="hint">${esc(t("recoil-estimate"))}</p>` : ""}`;
+    if (host) host.innerHTML = `<p>${esc(t("recoil-velocity"))} ${esc(recoilResult.velocity_display)} ${esc(shownUnit(recoilResult.velocity_unit))} · ${esc(t("energy"))} ${esc(recoilResult.energy_display)} ${esc(recoilResult.energy_unit)}</p><p>${esc(recoilResult.convention || "")}</p>${recoilResult.reduction_is_estimate ? `<p class="hint">${esc(t("recoil-estimate"))}</p>` : ""}`;
   } catch (error) {
     if (msg) msg.textContent = String(error);
   }
@@ -5369,10 +5506,15 @@ async function drawReticle() {
   if (reticleState.showHold && lastSolve && lastSolve.elevation) {
     body.elevation_mrad = Number(lastSolve.elevation.mrad) || 0;
     body.windage_mrad = Number(lastSolve.windage.mrad) || 0;
-    if (lastSolve.lead && lastSolve.lead.lead) body.lead_mrad = Number(lastSolve.lead.lead.mrad) || 0;
+    if (lastSolve.lead) {
+      body.lead_mrad = Number(lastSolve.lead.lead ? lastSolve.lead.lead.mrad : lastSolve.lead.mrad) || 0;
+    }
   }
+  const seq = ++reticleSeq;
   try {
-    reticleScene = await call("reticle_scene", { body });
+    const nextScene = await call("reticle_scene", { body });
+    if (seq !== reticleSeq || page !== "reticle") return;
+    reticleScene = nextScene;
     host.innerHTML = reticleSvg(reticleScene);
     const readout = document.getElementById("reticle-readout");
     if (readout) readout.textContent = reticleReadout(reticleScene);
@@ -5397,6 +5539,7 @@ async function drawReticle() {
     const svg = host.querySelector("svg");
     if (svg) svg.addEventListener("click", reticleClick);
   } catch (error) {
+    if (seq !== reticleSeq || page !== "reticle") return;
     host.innerHTML = `<p class="error">${esc(error)}</p>`;
   }
 }
@@ -6013,17 +6156,21 @@ function compareBody() {
 
 async function runCompare() {
   const node = document.getElementById("compare-result");
-  if (!node) return;
+  if (!node || page !== "compare") return;
+  const seq = ++compareSeq;
   if (!compareIds.length) {
     const none = !(boot.equipment.profiles || []).length;
     node.innerHTML = none ? emptyCta("compare-empty") : `<p class="ho-hint">${esc(t("compare-need"))}</p>`;
     return;
   }
   try {
-    compareResult = await call("compare", { body: compareBody() });
+    const nextCompare = await call("compare", { body: compareBody() });
+    if (seq !== compareSeq || page !== "compare") return;
+    compareResult = nextCompare;
     compareError = "";
     node.innerHTML = compareResultHtml(compareResult);
   } catch (error) {
+    if (seq !== compareSeq || page !== "compare") return;
     compareError = String(error);
     node.innerHTML = `<p class="error">${esc(compareError)}</p>` + (compareResult ? `<div class="hold stale">${compareResultHtml(compareResult)}</div>` : "");
   }
@@ -6690,11 +6837,18 @@ function applyPhoneReading(reading) {
 
 async function useCaptureAir(refresh) {
   rememberCaptureFields();
-  await call("solve", { body: solveBody() });
-  boot = await call("bootstrap");
-  if (refresh !== false) {
-    captureError = false;
-    captureNote = t("capture-air-used");
+  try {
+    await call("solve", { body: solveBody() });
+    boot = await call("bootstrap");
+    if (refresh !== false) {
+      captureError = false;
+      captureNote = t("capture-air-used");
+      render();
+    }
+  } catch (error) {
+    if (refresh === false) throw error;
+    captureError = true;
+    captureNote = errorText(error);
     render();
   }
 }
@@ -7069,8 +7223,10 @@ function scheduleGroup(delay) {
 async function runGroupAnalysis() {
   if (page !== "groups") return;
   rememberGroupFields();
+  const seq = ++groupSeq;
   try {
     const analysis = await call("analyze_group", { body: groupBody() });
+    if (seq !== groupSeq || page !== "groups") return;
     groupState().analysis = analysis;
     groupState().error = "";
     const host = document.getElementById("group-results");
@@ -7079,6 +7235,7 @@ async function runGroupAnalysis() {
     if (save) save.disabled = !(analysis && analysis.can_save);
     paintGroup();
   } catch (error) {
+    if (seq !== groupSeq || page !== "groups") return;
     groupState().error = groupError(error);
     const node = document.getElementById("group-error");
     if (node) node.textContent = groupState().error;
@@ -7250,6 +7407,9 @@ function bindGroupCanvas(canvas) {
     const state = groupState();
     if (state.drag && state.tool === "move") scheduleGroup(30);
     state.drag = null;
+  });
+  canvas.addEventListener("pointercancel", () => {
+    groupState().drag = null;
   });
   canvas.addEventListener("wheel", (event) => {
     event.preventDefault();

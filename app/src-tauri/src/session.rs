@@ -33,7 +33,7 @@ pub fn solve(store: &Store, body: &Value) -> Result<Value, String> {
         .ok_or("the solver returned no point")?;
     let step = qty(body, "range_step", Dimension::Length, "m").unwrap_or(10.0);
     let wind_step = qty(body, "wind_step", Dimension::Velocity, "mps").unwrap_or(1.0);
-    let sensitivity = nearby(store, body, range_m, step, wind_step, angular);
+    let sensitivity = nearby(&shot, range_m, step, wind_step, angular);
     let mut remembered = body.clone();
     if let Some(object) = remembered.as_object_mut() {
         object.insert("angular".into(), json!(angular));
@@ -311,6 +311,13 @@ pub fn chart(store: &Store, body: &Value) -> Result<Value, String> {
     let start = qty(body, "from", Dimension::Length, "m").unwrap_or(0.0);
     let end = qty(body, "to", Dimension::Length, "m").unwrap_or(1000.0);
     let step = qty(body, "step", Dimension::Length, "m").unwrap_or(50.0);
+    if !start.is_finite() || !end.is_finite() || !step.is_finite() || step <= 0.0 || end < start {
+        return Err("the chart needs a positive step and an end at or after the start".into());
+    }
+    let points_guess = ((end - start) / step).floor();
+    if !points_guess.is_finite() || points_guess > 200.0 {
+        return Err("a chart can have at most 200 points".into());
+    }
     let units = store.units()?;
     let angular = body
         .get("angular")
@@ -753,50 +760,40 @@ fn build_shot(store: &Store, body: &Value) -> Result<(Shot, Meta), String> {
     ))
 }
 
-fn nearby(
-    store: &Store,
-    body: &Value,
-    range_m: f64,
-    step: f64,
-    wind_step: f64,
-    angular: &str,
-) -> Value {
+fn nearby(shot: &Shot, range_m: f64, step: f64, wind_step: f64, angular: &str) -> Value {
     let mut items = Vec::new();
     for (label, range) in [("minus", range_m - step), ("plus", range_m + step)] {
         if range <= 0.0 {
             continue;
         }
-        if let Ok((shot, _)) = build_shot(store, body) {
-            if let Ok(solution) = holdover_core::solve(&shot, range) {
-                if let Some(point) = solution.points.first() {
-                    items.push(json!({
-                        "kind": "range",
-                        "label": label,
-                        "range_m": range,
-                        "elevation": hold_json(&point.elevation, angular),
-                        "windage": hold_json(&point.windage, angular),
-                    }));
-                }
+        if let Ok(solution) = holdover_core::solve(shot, range) {
+            if let Some(point) = solution.points.first() {
+                items.push(json!({
+                    "kind": "range",
+                    "label": label,
+                    "range_m": range,
+                    "elevation": hold_json(&point.elevation, angular),
+                    "windage": hold_json(&point.windage, angular),
+                }));
             }
         }
     }
-    if let Ok((mut shot, _)) = build_shot(store, body) {
-        let base = shot.wind.speed_mps;
-        for (label, speed) in [
-            ("slower", (base - wind_step).max(0.0)),
-            ("faster", base + wind_step),
-        ] {
-            shot.wind.speed_mps = speed;
-            if let Ok(solution) = holdover_core::solve(&shot, range_m) {
-                if let Some(point) = solution.points.first() {
-                    items.push(json!({
-                        "kind": "wind",
-                        "label": label,
-                        "speed_mps": speed,
-                        "elevation": hold_json(&point.elevation, angular),
-                        "windage": hold_json(&point.windage, angular),
-                    }));
-                }
+    let mut wind_shot = shot.clone();
+    let base = wind_shot.wind.speed_mps;
+    for (label, speed) in [
+        ("slower", (base - wind_step).max(0.0)),
+        ("faster", base + wind_step),
+    ] {
+        wind_shot.wind.speed_mps = speed;
+        if let Ok(solution) = holdover_core::solve(&wind_shot, range_m) {
+            if let Some(point) = solution.points.first() {
+                items.push(json!({
+                    "kind": "wind",
+                    "label": label,
+                    "speed_mps": speed,
+                    "elevation": hold_json(&point.elevation, angular),
+                    "windage": hold_json(&point.windage, angular),
+                }));
             }
         }
     }
@@ -1287,20 +1284,19 @@ pub fn truing(store: &Store, body: &Value) -> Result<Value, String> {
     store.mutate_body("profile", profile_id, |record| {
         let mut truing = record
             .get("truing")
+            .filter(|value| value.is_object())
             .cloned()
             .unwrap_or_else(|| json!({ "history": [] }));
-        if !truing
-            .get("history")
-            .map(|value| value.is_array())
-            .unwrap_or(false)
-        {
-            truing["history"] = json!([]);
+        if let Some(object) = truing.as_object_mut() {
+            let history = object.entry("history").or_insert_with(|| json!([]));
+            if !history.is_array() {
+                *history = json!([]);
+            }
+            if let Some(array) = history.as_array_mut() {
+                array.push(entry.clone());
+            }
+            object.insert("active".into(), after.clone());
         }
-        truing["history"]
-            .as_array_mut()
-            .expect("history array")
-            .push(entry.clone());
-        truing["active"] = after.clone();
         record.insert("truing".into(), truing);
         Ok(())
     })?;
@@ -2934,5 +2930,75 @@ mod tests {
             click.contains("mrad"),
             "click stays in the scope's unit, got {click}"
         );
+    }
+
+    #[test]
+    fn chart_rejects_invalid_or_excessive_ranges() {
+        let store = store();
+        let id = store.bootstrap().unwrap()["settings"]["active_profile_id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        assert!(chart(
+            &store,
+            &json!({
+                "profile_ids": [&id],
+                "from": {"text": "0 m", "unit": "m"},
+                "to": {"text": "1000 m", "unit": "m"},
+                "step": {"text": "0 m", "unit": "m"},
+                "current_air": air(),
+            })
+        )
+        .is_err());
+        assert!(chart(
+            &store,
+            &json!({
+                "profile_ids": [&id],
+                "from": {"text": "500 m", "unit": "m"},
+                "to": {"text": "100 m", "unit": "m"},
+                "step": {"text": "50 m", "unit": "m"},
+                "current_air": air(),
+            })
+        )
+        .is_err());
+        assert!(chart(
+            &store,
+            &json!({
+                "profile_ids": [&id],
+                "from": {"text": "0 m", "unit": "m"},
+                "to": {"text": "1000 m", "unit": "m"},
+                "step": {"text": "1 m", "unit": "m"},
+                "current_air": air(),
+            })
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn truing_does_not_panic_when_existing_truing_field_is_malformed() {
+        let store = store();
+        let id = store.bootstrap().unwrap()["settings"]["active_profile_id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        store
+            .mutate_body("profile", &id, |record| {
+                record.insert("truing".into(), json!("corrupt"));
+                Ok(())
+            })
+            .unwrap();
+        let applied = truing(
+            &store,
+            &json!({
+                "profile_id": &id,
+                "kind": "tracking",
+                "confirm": true,
+                "advertised": {"text": "10 mrad", "unit": "mrad"},
+                "observed": {"text": "9.8 mrad", "unit": "mrad"},
+                "current_air": air(),
+            }),
+        )
+        .unwrap();
+        assert_eq!(applied["applied"], true);
     }
 }

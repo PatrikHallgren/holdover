@@ -45,6 +45,12 @@ impl DragModel {
     }
 }
 
+/// Reference atmosphere recorded alongside a published ballistic coefficient.
+///
+/// `PreparedDrag::k` uses the physical drag equation with the active air density
+/// directly rather than a density-normalized retardation table, so `BcReference`
+/// is preserved as metadata describing the conditions under which the maker
+/// published the BC (for example, Federal's GM308M2 table in Army Standard Metro).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum BcReference {
     Icao,
@@ -110,7 +116,7 @@ enum Kind {
 
 impl PreparedDrag {
     pub(crate) fn prepare(spec: &DragSpec, mass_kg: f64, diameter_m: f64) -> Result<Self> {
-        if mass_kg <= 0.0 || diameter_m <= 0.0 {
+        if !(mass_kg.is_finite() && mass_kg > 0.0 && diameter_m.is_finite() && diameter_m > 0.0) {
             return Err(Error::Invalid(
                 "bullet weight and diameter must be positive",
             ));
@@ -123,12 +129,15 @@ impl PreparedDrag {
                     ));
                 }
                 for band in bands {
-                    if band.bc_lb_per_in2 <= 0.0 {
+                    if !(band.bc_lb_per_in2.is_finite() && band.bc_lb_per_in2 > 0.0) {
                         return Err(Error::Invalid("BC must be positive"));
+                    }
+                    if !band.min_mps.is_finite() {
+                        return Err(Error::Invalid("BC velocity threshold must be finite"));
                     }
                 }
                 let mut bands = bands.clone();
-                bands.sort_by(|a, b| a.min_mps.partial_cmp(&b.min_mps).unwrap());
+                bands.sort_by(|a, b| a.min_mps.total_cmp(&b.min_mps));
                 Ok(Self {
                     kind: Kind::Standard {
                         model: *model,
@@ -320,5 +329,18 @@ mod tests {
         let (plain_low, _) = plain.k(1.0, 340.0, 1.225);
         assert!((scaled / base - 1.25).abs() < 1e-12);
         assert!((outside - plain_low).abs() < 1e-12);
+    }
+
+    #[test]
+    fn non_finite_min_mps_is_rejected() {
+        let spec = DragSpec::Standard {
+            model: DragModel::G7,
+            bands: vec![BcBand {
+                bc_lb_per_in2: 0.3,
+                min_mps: f64::NAN,
+                reference: BcReference::Icao,
+            }],
+        };
+        assert!(PreparedDrag::prepare(&spec, 0.01, 0.0078).is_err());
     }
 }

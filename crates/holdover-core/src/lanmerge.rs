@@ -10,8 +10,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use serde_json::{Map, Value};
 
 use crate::sync::{
-    is_deleted, later_time, record_label, FieldStamp, MergeStatus, SyncBase, SyncError, SyncRecord,
-    BUNDLE_SCHEMA_VERSION,
+    is_deleted, later_time, record_label, FieldStamp, MergeStatus, SeenRevision, SyncBase,
+    SyncError, SyncRecord, BUNDLE_SCHEMA_VERSION,
 };
 
 /// LAN messages carry the same schema number as a bundle. A mismatch refuses
@@ -116,6 +116,8 @@ pub struct LanRow {
     pub merged: Option<Stamped>,
     pub local: Option<Stamped>,
     pub remote: Option<Stamped>,
+    pub(crate) auto_fields: BTreeMap<String, Value>,
+    pub(crate) auto_stamps: BTreeMap<String, FieldStamp>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -239,7 +241,20 @@ pub fn lan_commit(
         match choice {
             LanChoice::KeepMine => {
                 let kept = row.local.clone().ok_or(SyncError::BadRecord("local"))?;
-                bases.push((row.id.clone(), base_from(&kept)));
+                let mut base = base_from(&kept);
+                if let Some(remote) = row.remote.as_ref() {
+                    if kept.record.device_id != remote.record.device_id {
+                        base.devices.push(remote.record.device_id.clone());
+                    }
+                    base.seen.push(SeenRevision {
+                        device_id: remote.record.device_id.clone(),
+                        revision: remote.record.revision,
+                        updated_at: remote.record.updated_at.clone(),
+                        deleted: is_deleted(&remote.record),
+                    });
+                }
+                bases.push((row.id.clone(), base));
+                writes.push(kept);
             }
             LanChoice::TakeTheirs => {
                 let taken = row.remote.clone().ok_or(SyncError::BadRecord("remote"))?;
@@ -332,6 +347,8 @@ fn one_sided(row: &Stamped, push: bool) -> LanRow {
         merged,
         local: push.then(|| row.clone()),
         remote: (!push).then(|| row.clone()),
+        auto_fields: BTreeMap::new(),
+        auto_stamps: BTreeMap::new(),
     }
 }
 
@@ -349,6 +366,11 @@ fn both(
     if same {
         return unchanged(local, remote);
     }
+    if matches_record(&local.record, local_base)
+        && local_base.is_some_and(|base| seen_hit(base, &remote.record))
+    {
+        return unchanged(local, remote);
+    }
     if append_only_kind(&local.record.kind) {
         return append_only(local, remote, local_base, remote_base);
     }
@@ -359,25 +381,19 @@ fn both(
     keys.extend(remote_fields.keys().cloned());
     let local_delete = delete_changed(local, local_base);
     let remote_delete = delete_changed(remote, remote_base);
-    if is_deleted(&local.record) && is_deleted(&remote.record) {
+    let local_deleted = is_deleted(&local.record);
+    let remote_deleted = is_deleted(&remote.record);
+    if local_deleted && remote_deleted {
         return unchanged(local, remote);
     }
-    if (local_delete || remote_delete) && (is_deleted(&local.record) || is_deleted(&remote.record))
-    {
-        let other_edited = if is_deleted(&remote.record) {
-            fields_changed(local, local_base, &local_fields)
+    if local_deleted != remote_deleted {
+        let other_edited = if remote_deleted {
+            local_delete || fields_changed(local, local_base, &local_fields)
         } else {
-            fields_changed(remote, remote_base, &remote_fields)
+            remote_delete || fields_changed(remote, remote_base, &remote_fields)
         };
-        let only_delete =
-            (is_deleted(&remote.record) && remote_delete && !local_delete && !other_edited)
-                || (is_deleted(&local.record) && local_delete && !remote_delete && !other_edited);
-        if only_delete {
-            let source = if is_deleted(&remote.record) {
-                remote
-            } else {
-                local
-            };
+        if !other_edited {
+            let source = if remote_deleted { remote } else { local };
             return LanRow {
                 id: local.record.id.clone(),
                 kind: local.record.kind.clone(),
@@ -391,11 +407,11 @@ fn both(
                 merged: Some(source.clone()),
                 local: Some(local.clone()),
                 remote: Some(remote.clone()),
+                auto_fields: BTreeMap::new(),
+                auto_stamps: BTreeMap::new(),
             };
         }
-        if local_delete != remote_delete {
-            return conflict_row(local, remote, Vec::new(), false);
-        }
+        return conflict_row(local, remote, Vec::new(), false);
     }
     let mut chosen: BTreeMap<String, Value> = BTreeMap::new();
     let mut chosen_stamps: BTreeMap<String, FieldStamp> = BTreeMap::new();
@@ -412,7 +428,7 @@ fn both(
         }
         let local_changed = field_changed(local, local_base, &key);
         let remote_changed = field_changed(remote, remote_base, &key);
-        if local_changed && remote_changed {
+        if (local_changed && remote_changed) || (!local_changed && !remote_changed) {
             conflicts.push(LanConflict {
                 field: key.clone(),
                 local_text: preview_text(lv),
@@ -431,11 +447,13 @@ fn both(
         }
     }
     if !conflicts.is_empty() {
-        return conflict_row(
+        return conflict_row_with_auto(
             local,
             remote,
             conflicts,
             keep_both_allowed(&local.record, &remote.record),
+            chosen,
+            chosen_stamps,
         );
     }
     let merged = assemble(local, remote, chosen, chosen_stamps);
@@ -452,6 +470,8 @@ fn both(
         merged: Some(merged),
         local: Some(local.clone()),
         remote: Some(remote.clone()),
+        auto_fields: BTreeMap::new(),
+        auto_stamps: BTreeMap::new(),
     }
 }
 
@@ -476,14 +496,12 @@ fn append_only(
         );
     }
     let source = if remote_changed { remote } else { local };
-    let status = if is_deleted(&source.record) && !is_deleted(&local.record)
-        || is_deleted(&source.record) && remote_changed
-    {
-        MergeStatus::Deleted
-    } else if remote_changed || local_changed {
-        MergeStatus::Updated
-    } else {
+    let status = if !remote_changed && !local_changed {
         MergeStatus::Unchanged
+    } else if is_deleted(&source.record) {
+        MergeStatus::Deleted
+    } else {
+        MergeStatus::Updated
     };
     if status == MergeStatus::Unchanged {
         return unchanged(local, remote);
@@ -501,6 +519,8 @@ fn append_only(
         merged: Some(source.clone()),
         local: Some(local.clone()),
         remote: Some(remote.clone()),
+        auto_fields: BTreeMap::new(),
+        auto_stamps: BTreeMap::new(),
     }
 }
 
@@ -518,6 +538,8 @@ fn unchanged(local: &Stamped, remote: &Stamped) -> LanRow {
         merged: None,
         local: Some(local.clone()),
         remote: Some(remote.clone()),
+        auto_fields: BTreeMap::new(),
+        auto_stamps: BTreeMap::new(),
     }
 }
 
@@ -526,6 +548,24 @@ fn conflict_row(
     remote: &Stamped,
     conflicts: Vec<LanConflict>,
     keep_both: bool,
+) -> LanRow {
+    conflict_row_with_auto(
+        local,
+        remote,
+        conflicts,
+        keep_both,
+        BTreeMap::new(),
+        BTreeMap::new(),
+    )
+}
+
+fn conflict_row_with_auto(
+    local: &Stamped,
+    remote: &Stamped,
+    conflicts: Vec<LanConflict>,
+    keep_both: bool,
+    auto_fields: BTreeMap<String, Value>,
+    auto_stamps: BTreeMap<String, FieldStamp>,
 ) -> LanRow {
     LanRow {
         id: local.record.id.clone(),
@@ -540,14 +580,16 @@ fn conflict_row(
         merged: None,
         local: Some(local.clone()),
         remote: Some(remote.clone()),
+        auto_fields,
+        auto_stamps,
     }
 }
 
 fn merge_fields(row: &LanRow, picks: &BTreeMap<String, Side>) -> Result<Stamped, SyncError> {
     let local = row.local.as_ref().ok_or(SyncError::BadRecord("local"))?;
     let remote = row.remote.as_ref().ok_or(SyncError::BadRecord("remote"))?;
-    if row.conflicts.is_empty() {
-        // Delete versus edit, or two kinds. A field map cannot express that.
+    if row.conflicts.is_empty() || append_only_kind(&local.record.kind) {
+        // Delete versus edit, append-only record, or two kinds. A field map cannot express that.
         return Err(SyncError::Unresolved);
     }
     if picks.len() != row.conflicts.len()
@@ -560,34 +602,21 @@ fn merge_fields(row: &LanRow, picks: &BTreeMap<String, Side>) -> Result<Stamped,
     }
     let local_fields = values_of(local);
     let remote_fields = values_of(remote);
-    let mut keys = BTreeSet::new();
-    keys.extend(local_fields.keys().cloned());
-    keys.extend(remote_fields.keys().cloned());
-    let mut chosen = BTreeMap::new();
-    let mut stamps = BTreeMap::new();
-    for key in keys {
-        let conflict = row.conflicts.iter().any(|item| item.field == key);
-        let side = if conflict {
-            picks.get(&key).copied().unwrap()
-        } else if remote_fields.contains_key(&key) && !local_fields.contains_key(&key) {
-            Side::Theirs
-        } else {
-            Side::Mine
-        };
-        // For non-conflicts that differ, the preview already auto-merged. The
-        // field choice path is only for rows whose every difference is listed
-        // or equal. Rebuild equals from local, and conflicts from the pick.
+    let mut chosen = row.auto_fields.clone();
+    let mut stamps = row.auto_stamps.clone();
+    for conflict in &row.conflicts {
+        let key = &conflict.field;
+        let side = picks.get(key).copied().ok_or(SyncError::Unresolved)?;
         let (value, stamp_row) = match side {
-            Side::Mine => (local_fields.get(&key), local),
-            Side::Theirs => (remote_fields.get(&key), remote),
+            Side::Mine => (local_fields.get(key), local),
+            Side::Theirs => (remote_fields.get(key), remote),
         };
-        if !conflict && local_fields.get(&key) != remote_fields.get(&key) {
-            // Should have been listed. Refuse rather than guess.
-            return Err(SyncError::BadRecord("field"));
-        }
         if let Some(value) = value {
             chosen.insert(key.clone(), value.clone());
-            stamps.insert(key.clone(), stamp_of(stamp_row, &key));
+            stamps.insert(key.clone(), stamp_of(stamp_row, key));
+        } else {
+            chosen.remove(key);
+            stamps.remove(key);
         }
     }
     Ok(assemble(local, remote, chosen, stamps))
@@ -698,6 +727,15 @@ fn matches_record(record: &SyncRecord, base: Option<&SyncBase>) -> bool {
         && record.revision == base.revision
         && record.updated_at == base.updated_at
         && is_deleted(record) == base.deleted
+}
+
+fn seen_hit(base: &SyncBase, remote: &SyncRecord) -> bool {
+    base.seen.iter().any(|seen| {
+        seen.device_id == remote.device_id
+            && seen.revision == remote.revision
+            && seen.updated_at == remote.updated_at
+            && seen.deleted == is_deleted(remote)
+    })
 }
 
 fn comparable(record: &SyncRecord) -> Value {
@@ -971,8 +1009,10 @@ mod tests {
         mine.insert("r".into(), LanChoice::KeepMine);
         let kept = lan_commit(&agreed, &mine).unwrap();
         let reversed = lan_commit(&swapped, &mine).unwrap();
-        assert!(kept.writes.is_empty());
-        assert!(reversed.writes.is_empty());
+        assert_eq!(kept.writes.len(), 1);
+        assert_eq!(kept.writes[0].record.body["label"], "Initiator");
+        assert_eq!(reversed.writes.len(), 1);
+        assert_eq!(reversed.writes[0].record.body["label"], "Responder");
         assert_ne!(
             agreed.rows[0].local.as_ref().unwrap().record.body["label"],
             swapped.rows[0].local.as_ref().unwrap().record.body["label"]
@@ -1125,5 +1165,178 @@ mod tests {
     fn a_newer_schema_constant_matches_the_bundle() {
         assert_eq!(LAN_SCHEMA, 1);
         let _ = json!({"schema": LAN_SCHEMA});
+    }
+
+    #[test]
+    fn mixed_conflict_and_one_sided_edit_preserves_auto_merged_fields() {
+        let ancestor = row(
+            "r",
+            "desk",
+            1,
+            "2026-11-01T00:00:01.000Z",
+            json!({"label": "Alpha", "notes": "old", "caliber": "6.5"}),
+            &[
+                ("label", "desk", 1, "2026-11-01T00:00:01.000Z"),
+                ("notes", "desk", 1, "2026-11-01T00:00:01.000Z"),
+                ("caliber", "desk", 1, "2026-11-01T00:00:01.000Z"),
+            ],
+        );
+        let base = base_for(&ancestor);
+        let mut local = ancestor.clone();
+        local.record.revision = 2;
+        local.record.body["label"] = json!("Mine");
+        local
+            .fields
+            .insert("label".into(), stamp("desk", 2, "2026-11-01T00:00:02.000Z"));
+        let mut remote = ancestor;
+        remote.record.device_id = "phone".into();
+        remote.record.revision = 2;
+        remote.record.body["label"] = json!("Theirs");
+        remote.record.body["notes"] = json!("Phone note");
+        remote.fields.insert(
+            "label".into(),
+            stamp("phone", 2, "2026-11-01T00:00:03.000Z"),
+        );
+        remote.fields.insert(
+            "notes".into(),
+            stamp("phone", 2, "2026-11-01T00:00:03.000Z"),
+        );
+        let bases = BTreeMap::from([("r".into(), base)]);
+        let preview = lan_preview(&[local], &[remote], &bases, &bases);
+        assert_eq!(preview.rows[0].status, MergeStatus::Conflict);
+        assert_eq!(preview.rows[0].conflicts.len(), 1);
+        assert_eq!(preview.rows[0].conflicts[0].field, "label");
+        let picks = BTreeMap::from([(
+            "r".into(),
+            LanChoice::Fields(BTreeMap::from([("label".into(), Side::Mine)])),
+        )]);
+        let commit = lan_commit(&preview, &picks).unwrap();
+        assert_eq!(commit.writes[0].record.body["label"], "Mine");
+        assert_eq!(commit.writes[0].record.body["notes"], "Phone note");
+        assert_eq!(commit.writes[0].record.body["caliber"], "6.5");
+    }
+
+    #[test]
+    fn keep_mine_is_not_overwritten_on_next_sync() {
+        let ancestor = row(
+            "r",
+            "desk",
+            1,
+            "2026-11-01T00:00:01.000Z",
+            json!({"label": "Shared"}),
+            &[("label", "desk", 1, "2026-11-01T00:00:01.000Z")],
+        );
+        let base = base_for(&ancestor);
+        let mut local = ancestor.clone();
+        local.record.revision = 2;
+        local.record.body["label"] = json!("Mine");
+        local
+            .fields
+            .insert("label".into(), stamp("desk", 2, "2026-11-01T00:00:02.000Z"));
+        let mut remote = ancestor;
+        remote.record.device_id = "phone".into();
+        remote.record.revision = 2;
+        remote.record.body["label"] = json!("Theirs");
+        remote.fields.insert(
+            "label".into(),
+            stamp("phone", 2, "2026-11-01T00:00:03.000Z"),
+        );
+        let bases = BTreeMap::from([("r".into(), base)]);
+        let preview = lan_preview(
+            std::slice::from_ref(&local),
+            std::slice::from_ref(&remote),
+            &bases,
+            &bases,
+        );
+        let commit = lan_commit(
+            &preview,
+            &BTreeMap::from([("r".into(), LanChoice::KeepMine)]),
+        )
+        .unwrap();
+        // Propagated to responder:
+        assert_eq!(commit.writes.len(), 1);
+        let next_bases = BTreeMap::from([(commit.bases[0].0.clone(), commit.bases[0].1.clone())]);
+        let next = lan_preview(
+            std::slice::from_ref(&commit.writes[0]),
+            std::slice::from_ref(&commit.writes[0]),
+            &next_bases,
+            &next_bases,
+        );
+        assert_eq!(next.rows[0].status, MergeStatus::Unchanged);
+        // Even if remote still holds its old revision, local's base remembers it as seen:
+        let still_old_remote = lan_preview(
+            std::slice::from_ref(&local),
+            std::slice::from_ref(&remote),
+            &next_bases,
+            &bases,
+        );
+        assert_eq!(still_old_remote.rows[0].status, MergeStatus::Unchanged);
+    }
+
+    #[test]
+    fn reconciled_tombstone_is_not_resurrected_by_stale_peer() {
+        let live = row(
+            "r",
+            "desk",
+            1,
+            "2026-11-01T00:00:01.000Z",
+            json!({"label": "Alpha"}),
+            &[("label", "desk", 1, "2026-11-01T00:00:01.000Z")],
+        );
+        let mut dead = live.clone();
+        dead.record.revision = 2;
+        dead.record.updated_at = "2026-11-01T00:00:04.000Z".into();
+        dead.record.deleted_at = Some("2026-11-01T00:00:04.000Z".into());
+        let local_bases = BTreeMap::from([("r".into(), base_for(&dead))]);
+        let remote_bases = BTreeMap::from([("r".into(), base_for(&live))]);
+        let preview = lan_preview(&[dead], &[live], &local_bases, &remote_bases);
+        assert_eq!(preview.rows[0].status, MergeStatus::Deleted);
+        assert!(is_deleted(&preview.rows[0].merged.as_ref().unwrap().record));
+    }
+
+    #[test]
+    fn unchanged_divergent_field_conflicts_without_initiator_bias() {
+        let local = row(
+            "r",
+            "desk",
+            1,
+            "2026-11-01T00:00:01.000Z",
+            json!({"label": "Desk"}),
+            &[("label", "desk", 1, "2026-11-01T00:00:01.000Z")],
+        );
+        let remote = row(
+            "r",
+            "phone",
+            1,
+            "2026-11-01T00:00:01.000Z",
+            json!({"label": "Phone"}),
+            &[("label", "phone", 1, "2026-11-01T00:00:01.000Z")],
+        );
+        let local_bases = BTreeMap::from([("r".into(), base_for(&local))]);
+        let remote_bases = BTreeMap::from([("r".into(), base_for(&remote))]);
+        let preview = lan_preview(&[local], &[remote], &local_bases, &remote_bases);
+        assert_eq!(preview.rows[0].status, MergeStatus::Conflict);
+        assert_eq!(preview.rows[0].conflicts[0].field, "label");
+    }
+
+    #[test]
+    fn append_only_local_delete_reports_deleted_status() {
+        let mut ancestor = row(
+            "c1",
+            "desk",
+            1,
+            "2026-11-01T00:00:01.000Z",
+            json!({"label": "String", "shots": [800]}),
+            &[("label", "desk", 1, "2026-11-01T00:00:01.000Z")],
+        );
+        ancestor.record.kind = "chrono".into();
+        let base = base_for(&ancestor);
+        let mut local_deleted = ancestor.clone();
+        local_deleted.record.revision = 2;
+        local_deleted.record.updated_at = "2026-11-01T00:00:05.000Z".into();
+        local_deleted.record.deleted_at = Some("2026-11-01T00:00:05.000Z".into());
+        let bases = BTreeMap::from([("c1".into(), base)]);
+        let preview = lan_preview(&[local_deleted], &[ancestor], &bases, &bases);
+        assert_eq!(preview.rows[0].status, MergeStatus::Deleted);
     }
 }

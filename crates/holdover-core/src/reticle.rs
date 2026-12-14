@@ -105,15 +105,18 @@ pub struct Eyepiece {
 impl Eyepiece {
     /// Pixels per true milliradian. Apparent field is fixed, so the true field is `apparent / magnification`.
     pub fn px_per_mrad(self) -> Result<f64> {
-        if self.magnification <= 0.0 {
+        if !(self.magnification.is_finite() && self.magnification > 0.0) {
             return Err(Error::Invalid("magnification must be positive"));
         }
-        if self.apparent_fov_deg <= 0.0 || self.apparent_fov_deg > 80.0 {
+        if !(self.apparent_fov_deg.is_finite()
+            && self.apparent_fov_deg > 0.0
+            && self.apparent_fov_deg <= 80.0)
+        {
             return Err(Error::Invalid(
                 "apparent field of view must be between 0 and 80 degrees",
             ));
         }
-        if self.viewport_px <= 0.0 {
+        if !(self.viewport_px.is_finite() && self.viewport_px > 0.0) {
             return Err(Error::Invalid("viewport must be positive"));
         }
         let apparent_mrad = self.apparent_fov_deg.to_radians() * 1000.0;
@@ -121,6 +124,9 @@ impl Eyepiece {
     }
 
     pub fn pixels(self, true_mrad: f64) -> Result<f64> {
+        if !true_mrad.is_finite() {
+            return Err(Error::Invalid("angle must be finite"));
+        }
         Ok(true_mrad * self.px_per_mrad()?)
     }
 }
@@ -131,13 +137,13 @@ pub fn subtension_factor(
     calibrated_magnification: f64,
     current_magnification: f64,
 ) -> Result<f64> {
-    if current_magnification <= 0.0 {
+    if !(current_magnification.is_finite() && current_magnification > 0.0) {
         return Err(Error::Invalid("magnification must be positive"));
     }
     match focal {
         FocalPlane::Ffp => Ok(1.0),
         FocalPlane::Sfp => {
-            if calibrated_magnification <= 0.0 {
+            if !(calibrated_magnification.is_finite() && calibrated_magnification > 0.0) {
                 return Err(Error::Invalid(
                     "an SFP reticle needs a calibrated magnification",
                 ));
@@ -155,10 +161,10 @@ pub fn to_mrad(value: f64, unit: ReticleUnit) -> f64 {
 }
 
 pub fn angular_mrad(size_m: f64, range_m: f64) -> Result<f64> {
-    if range_m <= 0.0 {
+    if !(range_m.is_finite() && range_m > 0.0) {
         return Err(Error::Invalid("range must be positive"));
     }
-    if size_m < 0.0 {
+    if !(size_m.is_finite() && size_m >= 0.0) {
         return Err(Error::Invalid("a target size cannot be negative"));
     }
     Ok(size_m / range_m * 1000.0)
@@ -171,7 +177,7 @@ pub fn target_diameter_px(diameter_m: f64, range_m: f64, eye: Eyepiece) -> Resul
 
 /// Centimetres per true milliradian at a range. 1 mrad is `range_m / 10` centimetres.
 pub fn cm_per_mrad(range_m: f64) -> Result<f64> {
-    if range_m <= 0.0 {
+    if !(range_m.is_finite() && range_m > 0.0) {
         return Err(Error::Invalid("range must be positive"));
     }
     Ok(range_m / 10.0)
@@ -218,7 +224,9 @@ fn validate(reticle: &Reticle) -> Result<()> {
     if reticle.elements.len() > 4000 {
         return Err(Error::Invalid("a reticle has too many marks"));
     }
-    if reticle.focal_plane == FocalPlane::Sfp && reticle.calibrated_magnification <= 0.0 {
+    if reticle.focal_plane == FocalPlane::Sfp
+        && !(reticle.calibrated_magnification.is_finite() && reticle.calibrated_magnification > 0.0)
+    {
         return Err(Error::Invalid(
             "an SFP reticle needs a calibrated magnification",
         ));
@@ -332,7 +340,7 @@ fn scale_mark(mark: &Mark, unit: ReticleUnit, factor: f64) -> Mark {
 }
 
 pub fn snap_value(value: f64, step: f64) -> f64 {
-    if step <= 0.0 || !value.is_finite() {
+    if !(step.is_finite() && step > 0.0 && value.is_finite()) {
         return value;
     }
     (value / step).round() * step
@@ -438,6 +446,9 @@ fn mirror_mark(mark: &Mark, axis: MirrorAxis) -> Mark {
 pub fn repeat_reticle(reticle: &Reticle, dx: f64, dy: f64, copies: u32) -> Result<Reticle> {
     if !(1..=40).contains(&copies) {
         return Err(Error::Invalid("repeat between 1 and 40 copies"));
+    }
+    if !(dx.is_finite() && dy.is_finite()) {
+        return Err(Error::Invalid("repeat offset must be finite"));
     }
     let mut copy = reticle.clone();
     let base = reticle.elements.clone();

@@ -147,14 +147,26 @@ pub fn virtual_temperature_k(temperature_k: f64, pressure_pa: f64, vapor_pa: f64
 }
 
 pub fn isa_station_pressure_pa(altitude_m: f64, sea_level_pa: f64) -> f64 {
+    if !altitude_m.is_finite() || !sea_level_pa.is_finite() || sea_level_pa <= 0.0 {
+        return 0.0;
+    }
     let t = isa_temperature_k(altitude_m);
+    if t <= 0.0 {
+        return 0.0;
+    }
     let exponent = STANDARD_GRAVITY / (LAPSE_K_PER_M * R_DRY);
     sea_level_pa * (t / T0_K).powf(exponent)
 }
 
 #[allow(dead_code)]
 pub fn isa_sea_level_pressure_pa(altitude_m: f64, station_pa: f64) -> f64 {
+    if !altitude_m.is_finite() || !station_pa.is_finite() || station_pa <= 0.0 {
+        return 0.0;
+    }
     let t = isa_temperature_k(altitude_m);
+    if t <= 0.0 {
+        return f64::INFINITY;
+    }
     let exponent = STANDARD_GRAVITY / (LAPSE_K_PER_M * R_DRY);
     station_pa * (T0_K / t).powf(exponent)
 }
@@ -164,7 +176,7 @@ pub fn isa_temperature_k(altitude_m: f64) -> f64 {
 }
 
 pub fn density_altitude_m(density: f64) -> f64 {
-    if density <= 0.0 {
+    if !density.is_finite() || density <= 0.0 {
         return f64::INFINITY;
     }
     let sigma = density / RHO0;
@@ -237,5 +249,18 @@ mod tests {
         atmo.pressure_pa = P0_PA;
         atmo.altitude_m = 100.0;
         assert!(!atmo.state().unwrap().pressure_kind_suspicious);
+    }
+
+    #[test]
+    fn extreme_altitude_does_not_produce_nan_pressure() {
+        let p = isa_station_pressure_pa(50_000.0, P0_PA);
+        assert_eq!(p, 0.0);
+        assert!(p.is_finite());
+        let mut atmo = Atmosphere::icao();
+        atmo.pressure_kind = PressureKind::SeaLevel;
+        atmo.altitude_m = 50_000.0;
+        let state = atmo.state().unwrap();
+        assert_eq!(state.density_kg_m3, 0.0);
+        assert!(state.speed_of_sound_mps.is_finite());
     }
 }

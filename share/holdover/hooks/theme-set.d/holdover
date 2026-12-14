@@ -2,7 +2,19 @@
 # Optional Omarchy theme-set hook. Installed only when the user asks, at
 # ~/.config/omarchy/hooks/theme-set.d/holdover. It does not change Omarchy.
 # The argument is the new theme name.
-runtime="${XDG_RUNTIME_DIR:-/tmp}"
-mkdir -p "$runtime/holdover"
-date -Is > "$runtime/holdover/theme-changed"
-printf '%s\n' "${1:-}" > "$runtime/holdover/theme-name"
+set -eu
+if [ -n "${XDG_RUNTIME_DIR:-}" ] && [ -d "$XDG_RUNTIME_DIR" ]; then
+  dir="$XDG_RUNTIME_DIR/holdover"
+  mkdir -p "$dir"
+  chmod 700 "$dir" 2>/dev/null || true
+else
+  dir="/tmp/holdover-$(id -u)"
+  umask 077
+  mkdir -p "$dir"
+  if [ ! -O "$dir" ] || [ -L "$dir" ]; then
+    exit 1
+  fi
+  chmod 700 "$dir" 2>/dev/null || true
+fi
+date -Is > "$dir/theme-changed"
+printf '%s\n' "${1:-}" > "$dir/theme-name"

@@ -23,7 +23,7 @@ use std::path::{Path, PathBuf};
 #[cfg(not(target_os = "android"))]
 use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 
 #[cfg(not(target_os = "android"))]
 use holdover_theme::text_scale_factor;
@@ -196,8 +196,19 @@ fn phone_prepare(kind: String) -> Result<Value, String> {
 }
 
 #[tauri::command]
-fn share_file(path: String, mime: String) -> Result<Value, String> {
-    phone::share_file(&path, &mime)
+fn share_file(
+    state: tauri::State<'_, AppState>,
+    path: String,
+    mime: String,
+) -> Result<Value, String> {
+    let mut allowed_dirs = Vec::new();
+    if let Ok(dir) = backup_dir(&state) {
+        allowed_dirs.push(dir);
+    }
+    if let Ok(dir) = store::secure_temp_dir() {
+        allowed_dirs.push(dir);
+    }
+    phone::share_file(&path, &mime, &allowed_dirs)
 }
 
 #[tauri::command]
@@ -268,21 +279,14 @@ fn range_card(state: tauri::State<'_, AppState>, body: Value) -> Result<Value, S
 /// Write the range card as a PDF at the physical page size and open it.
 #[tauri::command]
 fn card_pdf(state: tauri::State<'_, AppState>, body: Value) -> Result<Value, String> {
-    with_store(state, |store| {
-        let bytes = session::card_pdf_bytes(store, &body)?;
-        let stamp = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map(|duration| duration.as_secs())
-            .unwrap_or(0);
-        let path = std::env::temp_dir().join(format!("holdover-range-card-{stamp}.pdf"));
-        fs::write(&path, &bytes).map_err(|err| err.to_string())?;
-        let opened = open_pdf(&path);
-        Ok(json!({
-            "path": path,
-            "opened": opened,
-            "pdf_base64": base64_encode(&bytes),
-        }))
-    })
+    let bytes = with_store(state, |store| session::card_pdf_bytes(store, &body))?;
+    let path = store::write_temp_file("holdover-range-card", "pdf", &bytes)?;
+    let opened = open_pdf(&path);
+    Ok(json!({
+        "path": path,
+        "opened": opened,
+        "pdf_base64": base64_encode(&bytes),
+    }))
 }
 
 fn open_pdf(path: &Path) -> bool {
@@ -301,13 +305,22 @@ fn open_external(target: &str) -> bool {
     }
     #[cfg(not(target_os = "android"))]
     {
-        Command::new("xdg-open")
+        match Command::new("xdg-open")
+            .arg("--")
             .arg(target)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .spawn()
-            .is_ok()
+        {
+            Ok(mut child) => {
+                std::thread::spawn(move || {
+                    let _ = child.wait();
+                });
+                true
+            }
+            Err(_) => false,
+        }
     }
 }
 
@@ -359,16 +372,22 @@ fn save_document(state: tauri::State<'_, AppState>, body: Value) -> Result<Value
 
 #[tauri::command]
 fn open_document(state: tauri::State<'_, AppState>, id: String) -> Result<Value, String> {
-    with_store(state, |store| {
-        let target = store.document_target(&id)?;
-        let path = target["path"].as_str().unwrap_or("").to_string();
-        let opened = open_external(&path);
-        Ok(json!({
-            "kind": target["kind"],
-            "path": path,
-            "opened": opened,
-        }))
-    })
+    let source = with_store(state, |store| store.document_open_source(&id))?;
+    let (kind, path) = match source {
+        store::DocumentOpenSource::File(blob_path) => {
+            let bytes =
+                fs::read(&blob_path).map_err(|_| "the PDF is not on this computer".to_string())?;
+            let dest = store::write_temp_file("holdover-doc", "pdf", &bytes)?;
+            ("file", dest.display().to_string())
+        }
+        store::DocumentOpenSource::Link(url) => ("link", url),
+    };
+    let opened = open_external(&path);
+    Ok(json!({
+        "kind": kind,
+        "path": path,
+        "opened": opened,
+    }))
 }
 
 #[tauri::command]
@@ -571,23 +590,16 @@ fn target_save(state: tauri::State<'_, AppState>, body: Value) -> Result<Value, 
 /// Write a target sheet as a PDF. The scale bar is true paper size. The figure is 1:1 or 1:N.
 #[tauri::command]
 fn target_pdf(state: tauri::State<'_, AppState>, body: Value) -> Result<Value, String> {
-    with_store(state, |store| {
-        let printed = session::target_pdf_bytes(store, &body)?;
-        let stamp = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map(|duration| duration.as_secs())
-            .unwrap_or(0);
-        let path = std::env::temp_dir().join(format!("holdover-target-{stamp}.pdf"));
-        fs::write(&path, &printed.pdf).map_err(|err| err.to_string())?;
-        let opened = open_pdf(&path);
-        Ok(json!({
-            "path": path,
-            "opened": opened,
-            "pdf_base64": base64_encode(&printed.pdf),
-            "scale_denominator": printed.scale_denominator,
-            "scale_bar_mm": printed.scale_bar_mm,
-        }))
-    })
+    let printed = with_store(state, |store| session::target_pdf_bytes(store, &body))?;
+    let path = store::write_temp_file("holdover-target", "pdf", &printed.pdf)?;
+    let opened = open_pdf(&path);
+    Ok(json!({
+        "path": path,
+        "opened": opened,
+        "pdf_base64": base64_encode(&printed.pdf),
+        "scale_denominator": printed.scale_denominator,
+        "scale_bar_mm": printed.scale_bar_mm,
+    }))
 }
 
 #[tauri::command]
@@ -765,6 +777,7 @@ fn theme_loop(handle: tauri::AppHandle) {
     let mut follower = ThemeFollower::new();
     #[cfg_attr(target_os = "android", allow(unused_variables))]
     let paths = ThemePaths::new(theme_dir());
+    let mut last_body: Option<Value> = None;
     loop {
         let appearance = if let Some(state) = handle.try_state::<AppState>() {
             match state.store.lock() {
@@ -782,11 +795,14 @@ fn theme_loop(handle: tauri::AppHandle) {
             follower.reload(&paths)
         };
         let body = palette_body(&palette);
-        let _ = write_status(&body);
-        if handle.emit("theme", &body).is_err() {
-            break;
+        if last_body.as_ref() != Some(&body) {
+            let _ = write_status(&body);
+            if handle.emit("theme", &body).is_err() {
+                break;
+            }
+            last_body = Some(body);
         }
-        std::thread::sleep(Duration::from_millis(300));
+        std::thread::sleep(Duration::from_millis(500));
     }
 }
 

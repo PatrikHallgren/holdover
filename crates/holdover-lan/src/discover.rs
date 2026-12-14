@@ -162,7 +162,8 @@ pub fn advertise(
     host: &str,
 ) -> Result<Advertisement, LanError> {
     let daemon = ServiceDaemon::new().map_err(|_| LanError::new("mdns-unavailable"))?;
-    let instance = format!("holdover-{}", &device_id[..device_id.len().min(8)]);
+    let short_id: String = device_id.chars().take(8).collect();
+    let instance = format!("holdover-{short_id}");
     let host_name = format!("{instance}.local.");
     let ip: IpAddr = host
         .parse()
@@ -248,13 +249,19 @@ pub fn browse(wait: Duration) -> Result<Vec<Found>, LanError> {
 /// allows reuse so a listener that has just closed does not leave the port
 /// stuck. Two listeners still cannot hold the same port at once.
 pub fn bind_listener(preferred: u16) -> Result<(TcpListener, u16), LanError> {
+    bind_listener_ip(Ipv4Addr::UNSPECIFIED, preferred)
+}
+
+/// Bind on a specific IPv4 address. Falls back to an ephemeral port on the
+/// same address when `preferred` is busy.
+pub fn bind_listener_ip(ip: Ipv4Addr, preferred: u16) -> Result<(TcpListener, u16), LanError> {
     let mut ports = Vec::new();
     if preferred != 0 {
         ports.push(preferred);
     }
     ports.push(0);
     for port in ports {
-        if let Some(listener) = bind_one(port) {
+        if let Some(listener) = bind_one(ip, port) {
             let bound = listener
                 .local_addr()
                 .map_err(|_| LanError::new("disconnected"))?
@@ -265,10 +272,24 @@ pub fn bind_listener(preferred: u16) -> Result<(TcpListener, u16), LanError> {
     Err(LanError::new("disconnected"))
 }
 
-fn bind_one(port: u16) -> Option<TcpListener> {
+/// Prefer binding directly to the local Tailscale IPv4 address when one is
+/// present, falling back to `0.0.0.0` if Tailscale is not up yet.
+pub fn bind_tailscale_listener(preferred: u16) -> Result<(TcpListener, u16), LanError> {
+    if let Some(ip) = tailscale_hosts()
+        .first()
+        .and_then(|host| host.parse::<Ipv4Addr>().ok())
+    {
+        if let Ok(bound) = bind_listener_ip(ip, preferred) {
+            return Ok(bound);
+        }
+    }
+    bind_listener(preferred)
+}
+
+fn bind_one(ip: Ipv4Addr, port: u16) -> Option<TcpListener> {
     let socket = Socket::new(Domain::IPV4, Type::STREAM, None).ok()?;
     socket.set_reuse_address(true).ok()?;
-    let addr = SockAddr::from(SocketAddr::from(([0, 0, 0, 0], port)));
+    let addr = SockAddr::from(SocketAddr::from((ip, port)));
     socket.bind(&addr).ok()?;
     socket.listen(128).ok()?;
     Some(TcpListener::from(socket))
@@ -330,5 +351,15 @@ mod tests {
         drop(held);
         let (_again, reused) = bind_listener(port).unwrap();
         assert_eq!(reused, port);
+    }
+
+    #[test]
+    fn bind_listener_ip_binds_requested_interface() {
+        let (listener, port) = super::bind_listener_ip(std::net::Ipv4Addr::LOCALHOST, 0).unwrap();
+        assert_eq!(
+            listener.local_addr().unwrap().ip(),
+            std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST)
+        );
+        assert_ne!(port, 0);
     }
 }

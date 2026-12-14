@@ -95,11 +95,17 @@ pub fn render_target_pdf(sheet: &TargetPrint) -> PrintedTarget {
     let origin_y = margin_pt + (y - margin_pt) / 2.0;
     let cm_pt = round_pt(10.0) / f64::from(denom);
     if let Some(cell) = sheet.cell_cm {
-        if cell > 0.0 {
-            let half_w = sheet.span_cm.0 / 2.0;
-            let half_h = sheet.span_cm.1 / 2.0;
+        if cell.is_finite()
+            && cell > 0.0
+            && sheet.span_cm.0.is_finite()
+            && sheet.span_cm.1.is_finite()
+        {
+            const MAX_GRID_LINES: usize = 500;
+            let half_w = sheet.span_cm.0.max(0.0) / 2.0;
+            let half_h = sheet.span_cm.1.max(0.0) / 2.0;
             let mut at = -half_w;
-            while at <= half_w + 1e-6 {
+            let mut drawn = 0usize;
+            while at <= half_w + 1e-6 && drawn < MAX_GRID_LINES {
                 content.segment(
                     origin_x + at * cm_pt,
                     origin_y - half_h * cm_pt,
@@ -108,9 +114,11 @@ pub fn render_target_pdf(sheet: &TargetPrint) -> PrintedTarget {
                     false,
                 );
                 at += cell;
+                drawn += 1;
             }
             let mut at = -half_h;
-            while at <= half_h + 1e-6 {
+            let mut drawn = 0usize;
+            while at <= half_h + 1e-6 && drawn < MAX_GRID_LINES {
                 content.segment(
                     origin_x - half_w * cm_pt,
                     origin_y + at * cm_pt,
@@ -119,6 +127,7 @@ pub fn render_target_pdf(sheet: &TargetPrint) -> PrintedTarget {
                     false,
                 );
                 at += cell;
+                drawn += 1;
             }
         }
     }
@@ -257,14 +266,7 @@ fn layout(
 
 fn clip(text: &str, width: f64, font: f64) -> String {
     let max_chars = ((width / (font * 0.5)).floor() as usize).max(1);
-    let mut out = String::new();
-    for ch in text.chars() {
-        if out.chars().count() + 1 > max_chars {
-            break;
-        }
-        out.push(ch);
-    }
-    out
+    text.chars().take(max_chars).collect()
 }
 
 fn wrap(text: &str, width: f64, font: f64) -> Vec<String> {
@@ -426,7 +428,9 @@ fn assemble(width: f64, height: f64, streams: &[Vec<u8>]) -> Vec<u8> {
     objects.push(dict(&format!(
         "<</Type /Pages /Kids [{kids}] /Count {page_count}>>"
     )));
-    objects.push(dict("<</Type /Font /Subtype /Type1 /BaseFont /Helvetica>>"));
+    objects.push(dict(
+        "<</Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding>>",
+    ));
     for stream in streams {
         let content_obj_id = objects.len() + 2;
         objects.push(dict(&format!(
@@ -580,5 +584,34 @@ mod tests {
             (diameter - 283.46).abs() < 0.02,
             "10 cm ring drew {diameter} pt"
         );
+    }
+
+    #[test]
+    fn pdf_uses_winansi_encoding_and_guards_tiny_grid_cell() {
+        let mut sheet = sample();
+        sheet.title = "Älgbana 80 m · 15 °C".into();
+        let pdf = render_card_pdf(card_page("a4").unwrap(), &sheet);
+        let text = String::from_utf8_lossy(&pdf);
+        assert!(text.contains("/Encoding /WinAnsiEncoding"));
+
+        let tiny_grid = TargetPrint {
+            page_width_mm: 210.0,
+            page_height_mm: 297.0,
+            title: "Tiny grid".into(),
+            notes: Vec::new(),
+            rings_cm: Vec::new(),
+            paths: Vec::new(),
+            cell_cm: Some(1e-12),
+            span_cm: (20.0, 20.0),
+        };
+        let printed = render_target_pdf(&tiny_grid);
+        assert!(printed.pdf.starts_with(b"%PDF-1.4"));
+
+        let nan_grid = TargetPrint {
+            cell_cm: Some(f64::NAN),
+            ..tiny_grid
+        };
+        let printed_nan = render_target_pdf(&nan_grid);
+        assert!(printed_nan.pdf.starts_with(b"%PDF-1.4"));
     }
 }

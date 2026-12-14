@@ -7,9 +7,9 @@ use std::collections::BTreeMap;
 use std::io::{Cursor, Read, Write};
 
 use holdover_core::{
-    bundle_doc_value, choices_for, effect, merge_plan, merge_private, parse_bundle_doc,
-    referenced_blobs, strip_private, BundleDoc, CopyStamp, FieldStamp, Resolution, SeenRevision,
-    SyncBase, SyncRecord, BUNDLE_FORMAT, BUNDLE_SCHEMA_VERSION,
+    bundle_doc_value, choices_for, effect, field_values, merge_plan, merge_private,
+    parse_bundle_doc, referenced_blobs, strip_private, BundleDoc, CopyStamp, FieldStamp,
+    Resolution, SeenRevision, SyncBase, SyncRecord, BUNDLE_FORMAT, BUNDLE_SCHEMA_VERSION,
 };
 use rusqlite::params;
 use serde_json::{json, Value};
@@ -103,9 +103,10 @@ impl Store {
         commit: bool,
         abort_after: Option<usize>,
     ) -> Result<Value, String> {
-        let opened = open_entries(bytes)?;
+        let mut opened = open_entries(bytes)?;
         let doc = document_from_entries(&opened)?;
-        let blobs = blobs_from_entries(&opened, &doc)?;
+        let blobs = blobs_from_entries(&mut opened, &doc)?;
+        drop(opened);
         let local = load_records(&self.conn)?;
         let bases = load_bases(&self.conn)?;
         let strip = !doc.include_location;
@@ -161,13 +162,13 @@ impl Store {
                 write_base(&tx, id, base)?;
             }
         }
-        tx.commit().map_err(|err| err.to_string())?;
         for (hash, blob) in blobs {
             let stored = self.put_blob(&blob)?;
             if stored != hash {
                 return Err("bundle-corrupt".into());
             }
         }
+        tx.commit().map_err(|err| err.to_string())?;
         let mut written = preview;
         if let Some(object) = written.as_object_mut() {
             object.insert("written".into(), json!(true));
@@ -339,24 +340,22 @@ fn document_from_entries(files: &BTreeMap<String, Vec<u8>>) -> Result<BundleDoc,
 }
 
 fn blobs_from_entries(
-    files: &BTreeMap<String, Vec<u8>>,
+    files: &mut BTreeMap<String, Vec<u8>>,
     doc: &BundleDoc,
 ) -> Result<Vec<(String, Vec<u8>)>, String> {
     let needed = referenced_blobs(&doc.records);
-    let mut blobs = Vec::new();
-    for hash in &needed {
+    let mut blobs = Vec::with_capacity(needed.len());
+    for hash in needed {
         let path = format!("blobs/{hash}");
-        let bytes = files.get(&path).ok_or("bundle-corrupt")?;
-        if sha256(bytes) != *hash || !attachment_ok(bytes) {
+        let bytes = files.remove(&path).ok_or("bundle-corrupt")?;
+        if sha256(&bytes) != hash || !attachment_ok(&bytes) {
             return Err("bundle-corrupt".into());
         }
-        blobs.push((hash.clone(), bytes.clone()));
+        blobs.push((hash, bytes));
     }
     for key in files.keys() {
-        if let Some(hash) = key.strip_prefix("blobs/") {
-            if !needed.iter().any(|needed| needed == hash) {
-                return Err("bundle-foreign".into());
-            }
+        if key.starts_with("blobs/") {
+            return Err("bundle-foreign".into());
         }
     }
     Ok(blobs)
@@ -460,7 +459,7 @@ pub(crate) fn load_bases(
             row.map_err(|err| err.to_string())?;
         out.insert(
             id,
-            base_from_parts(&device, revision, &updated, deleted != 0, &suppress),
+            base_from_parts(&device, revision, &updated, deleted != 0, &suppress)?,
         );
     }
     Ok(out)
@@ -472,8 +471,17 @@ fn base_from_parts(
     updated: &str,
     deleted: bool,
     suppress: &str,
-) -> SyncBase {
-    let parsed: Value = serde_json::from_str(suppress).unwrap_or(json!({}));
+) -> Result<SyncBase, String> {
+    let parsed: Value = if suppress.trim().is_empty() {
+        json!({})
+    } else {
+        let value: Value = serde_json::from_str(suppress)
+            .map_err(|err| format!("corrupt sync_base suppress json: {err}"))?;
+        if !value.is_object() {
+            return Err("corrupt sync_base suppress json: expected object".into());
+        }
+        value
+    };
     let devices = parsed
         .get("devices")
         .and_then(|value| value.as_array())
@@ -504,7 +512,7 @@ fn base_from_parts(
                 .collect()
         })
         .unwrap_or_default();
-    SyncBase {
+    Ok(SyncBase {
         device_id: device.to_string(),
         revision,
         updated_at: updated.to_string(),
@@ -512,7 +520,7 @@ fn base_from_parts(
         devices,
         seen,
         fields: field_stamps(parsed.get("fields")),
-    }
+    })
 }
 
 fn field_stamps(value: Option<&Value>) -> BTreeMap<String, FieldStamp> {
@@ -614,6 +622,20 @@ pub(crate) fn upsert_record(
         ],
     )
     .map_err(|err| err.to_string())?;
+    for field in field_values(&record.body).keys() {
+        tx.execute(
+            "INSERT INTO field_rev (record_id, field, updated_at, device_id, revision)
+             VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![
+                record.id,
+                field,
+                record.updated_at,
+                record.device_id,
+                record.revision
+            ],
+        )
+        .map_err(|err| err.to_string())?;
+    }
     Ok(())
 }
 
@@ -627,7 +649,7 @@ fn allowed_path(path: &str) -> bool {
             && path.len() == "blobs/".len() + 64
             && path["blobs/".len()..]
                 .bytes()
-                .all(|byte| byte.is_ascii_hexdigit()))
+                .all(|byte| byte.is_ascii_digit() || matches!(byte, b'a'..=b'f')))
 }
 
 fn attachment_ok(bytes: &[u8]) -> bool {
@@ -1172,5 +1194,41 @@ mod tests {
             writer.write_all(bytes).unwrap();
         }
         writer.finish().unwrap().into_inner()
+    }
+
+    #[test]
+    fn allowed_path_requires_lowercase_hex_for_blobs() {
+        let lower = format!("blobs/{}", "a".repeat(64));
+        let upper = format!("blobs/{}", "A".repeat(64));
+        assert!(allowed_path(&lower));
+        assert!(!allowed_path(&upper));
+    }
+
+    #[test]
+    fn base_from_parts_rejects_malformed_suppress_json() {
+        assert!(base_from_parts("desk", 1, "2026-01-01T00:00:00Z", false, "").is_ok());
+        assert!(base_from_parts("desk", 1, "2026-01-01T00:00:00Z", false, "{}").is_ok());
+        assert!(base_from_parts("desk", 1, "2026-01-01T00:00:00Z", false, "{not-json").is_err());
+        assert!(base_from_parts("desk", 1, "2026-01-01T00:00:00Z", false, "[]").is_err());
+    }
+
+    #[test]
+    fn import_repopulates_field_rev_for_imported_records() {
+        let source = temp_store();
+        let saved = rifle(&source, "Alpha", "SECRET");
+        let id = saved["id"].as_str().unwrap().to_string();
+        let bytes = published(&source, false);
+        let dest = temp_store();
+        dest.import_bundle_bytes(&bytes, &BTreeMap::new(), true, None)
+            .unwrap();
+        let count: i64 = dest
+            .conn
+            .query_row(
+                "SELECT COUNT(*) FROM field_rev WHERE record_id = ?1",
+                params![id],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert!(count > 0, "expected field_rev to be populated after import");
     }
 }

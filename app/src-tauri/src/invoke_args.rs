@@ -498,7 +498,7 @@ fn at_word(js: &str, i: usize, word: &str) -> bool {
     if !js[i..].starts_with(word) {
         return false;
     }
-    let before = i.checked_sub(1).and_then(|prev| js[prev..].chars().next());
+    let before = js[..i].chars().next_back();
     let after = js[i + word.len()..].chars().next();
     !before.is_some_and(is_ident_char) && !after.is_some_and(is_ident_char)
 }
@@ -566,8 +566,31 @@ fn skip_regex(src: &str, i: usize) -> Option<usize> {
         return None;
     }
     let prev = prev_code_char(src, i);
-    if prev.is_some_and(|ch| ch.is_ascii_alphanumeric() || ch == '_' || ch == ')' || ch == ']') {
+    if prev.is_some_and(|ch| ch == ')' || ch == ']') {
         return None;
+    }
+    if prev.is_some_and(|ch| ch.is_ascii_alphanumeric() || ch == '_') {
+        let keyword = prev_word(src, i).is_some_and(|word| {
+            matches!(
+                word,
+                "return"
+                    | "case"
+                    | "throw"
+                    | "in"
+                    | "of"
+                    | "typeof"
+                    | "void"
+                    | "delete"
+                    | "yield"
+                    | "await"
+                    | "else"
+                    | "do"
+                    | "new"
+            )
+        });
+        if !keyword {
+            return None;
+        }
     }
     let mut j = i + 1;
     let mut class = false;
@@ -609,6 +632,28 @@ fn prev_code_char(src: &str, i: usize) -> Option<char> {
         j -= ch.len_utf8();
     }
     None
+}
+
+fn prev_word(src: &str, i: usize) -> Option<&str> {
+    let mut end = i;
+    while end > 0 {
+        let ch = src[..end].chars().next_back()?;
+        if ch.is_whitespace() {
+            end -= ch.len_utf8();
+        } else {
+            break;
+        }
+    }
+    let mut start = end;
+    while start > 0 {
+        let ch = src[..start].chars().next_back()?;
+        if is_ident_char(ch) {
+            start -= ch.len_utf8();
+        } else {
+            break;
+        }
+    }
+    (start < end).then_some(&src[start..end])
 }
 
 fn starts_string(src: &str, i: usize) -> bool {
@@ -864,5 +909,12 @@ mod tests {
             Some(["include_location".to_string()].as_slice())
         );
         check_sources(rust, include_str!("../../ui/app.js")).unwrap();
+    }
+
+    #[test]
+    fn at_word_handles_multibyte_utf8_prefix() {
+        let js = "·call(\"solve\", { body })";
+        let idx = js.find("call").unwrap();
+        assert!(super::at_word(js, idx, "call"));
     }
 }

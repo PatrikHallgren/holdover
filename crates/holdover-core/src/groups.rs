@@ -508,15 +508,15 @@ pub fn score_holes(points_mm: &[PlaneMm], target: &TargetDoc, alternate: bool) -
     let mut all_points = true;
     let mut total = 0;
     let best = ordered
-        .last()
-        .map(|ring| {
+        .iter()
+        .filter_map(|ring| {
             if alternate {
                 ring.points_alt
             } else {
                 ring.points_primary
             }
         })
-        .unwrap_or(None);
+        .max();
     for point in points_mm {
         let x_cm = point.x / 10.0;
         let y_cm = point.y / 10.0;
@@ -621,8 +621,11 @@ pub fn detect_blobs(
             let mut max_x = x;
             let mut min_y = y;
             let mut max_y = y;
-            let mut touches = x == 0 || y == 0 || x + 1 == width || y + 1 == height;
+            let mut touches = false;
             while let Some((cx, cy)) = stack.pop() {
+                if cx == 0 || cy == 0 || cx + 1 == width || cy + 1 == height {
+                    touches = true;
+                }
                 let gray = raster.gray[index(width, cx, cy)];
                 let weight = 255.0 - f64::from(gray);
                 area += 1.0;
@@ -635,9 +638,6 @@ pub fn detect_blobs(
                 max_y = max_y.max(cy);
                 for ny in cy.saturating_sub(1)..=cy.saturating_add(1).min(height - 1) {
                     for nx in cx.saturating_sub(1)..=cx.saturating_add(1).min(width - 1) {
-                        if nx == 0 || ny == 0 || nx + 1 == width || ny + 1 == height {
-                            touches = true;
-                        }
                         let next = index(width, nx, ny);
                         if seen[next] || raster.gray[next] > threshold {
                             continue;
@@ -698,17 +698,16 @@ pub fn rectified_rectangle(
     }
     let width_px = limited_px(width_mm * pixels_per_mm)?;
     let height_px = limited_px(height_mm * pixels_per_mm)?;
+    let inverse = invert_matrix(&homography.matrix)?;
     let mut gray = vec![255u8; (width_px as usize) * (height_px as usize)];
     for y in 0..height_px {
+        let plane_y = height_mm - (f64::from(y) + 0.5) / pixels_per_mm;
         for x in 0..width_px {
-            let plane = PlaneMm {
-                x: (f64::from(x) + 0.5) / pixels_per_mm,
-                y: height_mm - (f64::from(y) + 0.5) / pixels_per_mm,
-            };
-            let Some(pixel) = homography.invert_map(plane).ok() else {
+            let plane_x = (f64::from(x) + 0.5) / pixels_per_mm;
+            let Ok((px, py)) = apply_matrix(&inverse, plane_x, plane_y) else {
                 continue;
             };
-            gray[index(width_px, x, y)] = sample(source, pixel.x, pixel.y);
+            gray[index(width_px, x, y)] = sample(source, px, py);
         }
     }
     Ok(Rectified {
@@ -1879,5 +1878,49 @@ fn stroke(
             err += dx;
             y0 += sy;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::targets::target_by_id;
+
+    #[test]
+    fn score_holes_uses_max_ring_points_for_possible() {
+        let moose = target_by_id("moose").unwrap();
+        let holes = vec![PlaneMm { x: 0.0, y: 0.0 }, PlaneMm { x: 50.0, y: 0.0 }];
+        let report = score_holes(&holes, &moose, false);
+        assert!(report.available);
+        // SJF moose max ring is 5 points (rings: 5¹, 5, 4, 3), not 3.
+        assert_eq!(report.total, Some(10));
+        assert_eq!(report.possible, Some(10));
+
+        let roe = target_by_id("roe").unwrap();
+        let roe_alt = score_holes(&[PlaneMm { x: 0.0, y: 0.0 }], &roe, true);
+        assert_eq!(roe_alt.total, Some(10));
+        assert_eq!(roe_alt.possible, Some(10));
+    }
+
+    #[test]
+    fn detect_blobs_keeps_blob_one_pixel_from_edge() {
+        let width = 32u32;
+        let height = 32u32;
+        let mut gray = vec![255u8; (width * height) as usize];
+        // Draw a 5x5 dark disk starting at x=1..=5, y=1..=5 (1 px inside the border).
+        for y in 1..=5u32 {
+            for x in 1..=5u32 {
+                gray[index(width, x, y)] = 0;
+            }
+        }
+        let raster = Raster {
+            width,
+            height,
+            gray,
+        };
+        let blobs = detect_blobs(&raster, 90, 3.0, 10.0);
+        assert_eq!(blobs.len(), 1);
+        assert!((blobs[0].x - 3.5).abs() < 0.1);
+        assert!((blobs[0].y - 3.5).abs() < 0.1);
     }
 }

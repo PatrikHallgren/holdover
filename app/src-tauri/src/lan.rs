@@ -30,6 +30,7 @@ pub struct LanHub {
     session: Arc<Mutex<Option<ClientSync>>>,
     sync_gen: Arc<AtomicU64>,
     dialing: Arc<AtomicU64>,
+    applying: Arc<AtomicU64>,
     serving: Arc<AtomicUsize>,
     decision: Arc<Mutex<Option<bool>>>,
     worker: Option<thread::JoinHandle<()>>,
@@ -86,6 +87,7 @@ impl Default for LanHub {
             session: Arc::new(Mutex::new(None)),
             sync_gen: Arc::new(AtomicU64::new(0)),
             dialing: Arc::new(AtomicU64::new(0)),
+            applying: Arc::new(AtomicU64::new(0)),
             serving: Arc::new(AtomicUsize::new(0)),
             decision: Arc::new(Mutex::new(None)),
             worker: None,
@@ -124,15 +126,20 @@ pub fn arm_listener(hub: Arc<Mutex<LanHub>>, store: Arc<Mutex<Store>>) {
 }
 
 fn keep_listener(hub: Arc<Mutex<LanHub>>, store: Arc<Mutex<Store>>) {
+    let keeper_stop = hub
+        .lock()
+        .unwrap_or_else(|err| err.into_inner())
+        .keeper_stop
+        .clone();
     let mut saw_tailscale = !tailscale_hosts().is_empty();
     loop {
-        if keeper_stopped(&hub) {
+        if keeper_stop.load(Ordering::SeqCst) {
             break;
         }
         let tails = tailscale_hosts();
         let up = {
             let mut guard = hub.lock().unwrap_or_else(|err| err.into_inner());
-            if guard.keeper_stop.load(Ordering::SeqCst) {
+            if keeper_stop.load(Ordering::SeqCst) {
                 break;
             }
             if !guard.worker_alive() {
@@ -146,25 +153,18 @@ fn keep_listener(hub: Arc<Mutex<LanHub>>, store: Arc<Mutex<Store>>) {
                 saw_tailscale = true;
             }
         }
-        if !sleep_or_stop(&hub, LISTEN_RETRY) {
+        if !sleep_or_stop(&keeper_stop, LISTEN_RETRY) {
             break;
         }
     }
 }
 
-fn keeper_stopped(hub: &Mutex<LanHub>) -> bool {
-    hub.lock()
-        .unwrap_or_else(|err| err.into_inner())
-        .keeper_stop
-        .load(Ordering::SeqCst)
-}
-
 /// Sleep in short slices so a test can stop the retry without waiting the
 /// whole period. Returns false when the keeper was asked to stop.
-fn sleep_or_stop(hub: &Mutex<LanHub>, total: Duration) -> bool {
+fn sleep_or_stop(keeper_stop: &AtomicBool, total: Duration) -> bool {
     let slice = total / 20;
     for _ in 0..20 {
-        if keeper_stopped(hub) {
+        if keeper_stop.load(Ordering::SeqCst) {
             return false;
         }
         thread::sleep(slice);
@@ -283,7 +283,10 @@ impl LanHub {
     }
 
     fn sync_in_progress(&self) -> bool {
-        if self.dialing.load(Ordering::SeqCst) != 0 || self.serving.load(Ordering::SeqCst) != 0 {
+        if self.dialing.load(Ordering::SeqCst) != 0
+            || self.applying.load(Ordering::SeqCst) != 0
+            || self.serving.load(Ordering::SeqCst) != 0
+        {
             return true;
         }
         if self
@@ -526,10 +529,6 @@ impl LanHub {
             if stop_flag.load(Ordering::SeqCst) {
                 return;
             }
-            let mut view = match shared.lock() {
-                Ok(view) => view,
-                Err(_) => return,
-            };
             match result {
                 Ok(mut peer) => {
                     let mut hosts = offer.hosts.clone();
@@ -543,18 +542,26 @@ impl LanHub {
                     if let Ok(guard) = store.lock() {
                         let _ = guard.save_peer(&peer);
                     }
-                    view.mode = "paired".into();
-                    view.message = peer.name;
-                    view.code.clear();
-                    view.detail.clear();
+                    if stop_flag.load(Ordering::SeqCst) {
+                        return;
+                    }
+                    if let Ok(mut view) = shared.lock() {
+                        view.mode = "paired".into();
+                        view.message = peer.name;
+                        view.code.clear();
+                        view.detail.clear();
+                    }
                     lan_log("pair-join", "ok", &peer.host, DEFAULT_PORT);
                 }
                 Err(err) => {
-                    view.mode = "idle".into();
-                    view.message.clear();
-                    view.code = err.code.clone();
-                    view.detail = pair_detail(&offer.hosts, &err.code);
-                    lan_log_detail("pair-join", &err.code, &view.detail);
+                    let detail = pair_detail(&offer.hosts, &err.code);
+                    if let Ok(mut view) = shared.lock() {
+                        view.mode = "idle".into();
+                        view.message.clear();
+                        view.code = err.code.clone();
+                        view.detail = detail.clone();
+                    }
+                    lan_log_detail("pair-join", &err.code, &detail);
                 }
             }
         });
@@ -578,15 +585,14 @@ impl LanHub {
             .decision
             .lock()
             .map_err(|_| "the sync state is busy".to_string())?;
-        if self
+        let view = self
             .shared
             .lock()
-            .map_err(|_| "the sync state is busy".to_string())?
-            .pending_name
-            .is_empty()
-        {
+            .map_err(|_| "the sync state is busy".to_string())?;
+        if view.pending_name.is_empty() || view.pending_fp.is_empty() {
             return Err("lan-no-pending".into());
         }
+        drop(view);
         *slot = Some(accept);
         Ok(())
     }
@@ -604,6 +610,10 @@ impl LanHub {
                 .map_err(|_| "the library is busy".to_string())?;
             (guard.lan_identity()?, guard.lan_pins()?)
         };
+        #[cfg(not(test))]
+        let mut listener = SyncListener::bind_tailscale_on(identity, pins, DEFAULT_PORT)
+            .map_err(|err| err.code)?;
+        #[cfg(test)]
         let mut listener =
             SyncListener::bind_on(identity, pins, DEFAULT_PORT).map_err(|err| err.code)?;
         if listener.port != DEFAULT_PORT {
@@ -883,18 +893,29 @@ impl LanHub {
     pub fn sync_apply(&mut self, store: Arc<Mutex<Store>>, choices: &Value) -> Result<(), String> {
         let session = self.take_session().ok_or("lan-no-preview")?;
         let parsed = parse_choice_map(choices)?;
+        let generation = self.sync_gen.fetch_add(1, Ordering::SeqCst) + 1;
+        self.applying.store(generation, Ordering::SeqCst);
         if let Ok(mut view) = self.shared.lock() {
             view.message = "sync-applying".into();
             view.code.clear();
         }
         let shared = self.shared.clone();
+        let sync_gen = self.sync_gen.clone();
+        let applying = self.applying.clone();
         thread::spawn(move || {
+            let _guard = ApplyGuard {
+                applying,
+                generation,
+            };
             let outcome = panic::catch_unwind(AssertUnwindSafe(|| {
                 let mut catalog = ArcCatalog::new(store)?;
                 session
                     .finish(&mut catalog, &parsed)
                     .map_err(|err| err.code)
             }));
+            if sync_gen.load(Ordering::SeqCst) != generation {
+                return;
+            }
             match outcome {
                 Ok(Ok(())) => {
                     if let Ok(mut view) = shared.lock() {
@@ -1075,12 +1096,58 @@ impl LanHub {
     }
 }
 
+const MAX_INBOUND_CONNS: usize = 8;
+
+struct InboundSlot(Arc<AtomicUsize>);
+
+impl Drop for InboundSlot {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+fn try_acquire_inbound(active: &Arc<AtomicUsize>) -> Option<InboundSlot> {
+    loop {
+        let current = active.load(Ordering::SeqCst);
+        if current >= MAX_INBOUND_CONNS {
+            return None;
+        }
+        if active
+            .compare_exchange(current, current + 1, Ordering::SeqCst, Ordering::SeqCst)
+            .is_ok()
+        {
+            return Some(InboundSlot(active.clone()));
+        }
+    }
+}
+
+struct ApplyGuard {
+    applying: Arc<AtomicU64>,
+    generation: u64,
+}
+
+impl Drop for ApplyGuard {
+    fn drop(&mut self) {
+        let _ =
+            self.applying
+                .compare_exchange(self.generation, 0, Ordering::SeqCst, Ordering::SeqCst);
+    }
+}
+
 fn listen_loop(mut listener: SyncListener, stop: Arc<AtomicBool>, ctx: ListenCtx) {
+    let active_conns = Arc::new(AtomicUsize::new(0));
     while !stop.load(Ordering::SeqCst) {
         match listener.accept_sync(Duration::from_secs(1)) {
             Ok(accepted) => {
-                let ctx = ctx.clone();
-                thread::spawn(move || serve_inbound(ctx, accepted));
+                if let Some(slot) = try_acquire_inbound(&active_conns) {
+                    let ctx = ctx.clone();
+                    thread::spawn(move || {
+                        let _slot = slot;
+                        serve_inbound(ctx, accepted);
+                    });
+                } else {
+                    drop(accepted);
+                }
             }
             Err(err) if err.code == "disconnected" => {}
             Err(err) => {
@@ -1388,14 +1455,18 @@ fn syslog_line(line: &str) {
     crate::phone::log_line(line);
     #[cfg(not(target_os = "android"))]
     {
-        let message = std::ffi::CString::new(line)
-            .unwrap_or_else(|_| std::ffi::CString::new("holdover lan").unwrap());
-        unsafe {
+        static OPENLOG: std::sync::Once = std::sync::Once::new();
+        static IDENT: &std::ffi::CStr = c"holdover";
+        OPENLOG.call_once(|| unsafe {
             libc::openlog(
-                c"holdover".as_ptr(),
+                IDENT.as_ptr(),
                 libc::LOG_PID | libc::LOG_NDELAY,
                 libc::LOG_USER,
             );
+        });
+        let message = std::ffi::CString::new(line)
+            .unwrap_or_else(|_| std::ffi::CString::new("holdover lan").unwrap());
+        unsafe {
             libc::syslog(libc::LOG_INFO, c"%s".as_ptr(), message.as_ptr());
         }
     }
@@ -1626,15 +1697,16 @@ impl Store {
             }
             bundle::write_base(&tx, id, &stored)?;
         }
-        tx.commit().map_err(|err| err.to_string())?;
-        // PDF and photograph bytes land after the commit, by hash, matching a
-        // bundle import. A rollback then leaves no new blob file.
+        // Write content-addressed blobs after all SQL checks succeed, but
+        // before committing the transaction so a blob write failure rolls back
+        // the DB instead of leaving dangling blob hashes.
         for (hash, bytes) in blobs {
             let written = self.put_blob(bytes)?;
             if written != *hash {
                 return Err("blob".into());
             }
         }
+        tx.commit().map_err(|err| err.to_string())?;
         Ok(())
     }
 }
@@ -2646,5 +2718,49 @@ mod tests {
             )
             .unwrap();
         serde_json::from_str(&text).unwrap()
+    }
+
+    #[test]
+    fn inbound_connection_cap_enforces_limit_and_releases_on_drop() {
+        let active = Arc::new(AtomicUsize::new(0));
+        let mut slots = Vec::new();
+        for _ in 0..MAX_INBOUND_CONNS {
+            slots.push(try_acquire_inbound(&active).expect("slot"));
+        }
+        assert!(try_acquire_inbound(&active).is_none());
+        assert_eq!(active.load(Ordering::SeqCst), MAX_INBOUND_CONNS);
+        slots.pop();
+        assert_eq!(active.load(Ordering::SeqCst), MAX_INBOUND_CONNS - 1);
+        assert!(try_acquire_inbound(&active).is_some());
+        drop(slots);
+        assert_eq!(active.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn pair_decide_requires_both_pending_name_and_fingerprint() {
+        let mut hub = LanHub::default();
+        {
+            let mut view = hub.shared.lock().unwrap();
+            view.pending_name = "Pocket".into();
+            view.pending_fp.clear();
+        }
+        assert_eq!(hub.pair_decide(true), Err("lan-no-pending".into()));
+        {
+            let mut view = hub.shared.lock().unwrap();
+            view.pending_fp = "a".repeat(64);
+        }
+        assert!(hub.pair_decide(true).is_ok());
+    }
+
+    #[test]
+    fn sync_in_progress_tracks_in_flight_apply_across_cancel() {
+        let hub = LanHub::default();
+        hub.applying.store(1, Ordering::SeqCst);
+        assert!(hub.sync_in_progress());
+        hub.abandon_sync();
+        // Even after abandon_sync(), an active apply still blocks a concurrent sync_begin.
+        assert!(hub.sync_in_progress());
+        hub.applying.store(0, Ordering::SeqCst);
+        assert!(!hub.sync_in_progress());
     }
 }
