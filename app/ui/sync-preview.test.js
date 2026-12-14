@@ -12,9 +12,18 @@ import { fileURLToPath } from "node:url";
 const here = path.dirname(fileURLToPath(import.meta.url));
 const root = path.join(here, "../..");
 const app = fs.readFileSync(path.join(here, "app.js"), "utf8");
-const css = fs.readFileSync(path.join(here, "app.css"), "utf8")
-  + fs.readFileSync(path.join(here, "holdover-b.css"), "utf8");
+const formatSrc = fs.readFileSync(path.join(here, "js/format.js"), "utf8");
+const unitsSrc = fs.readFileSync(path.join(here, "js/units.js"), "utf8");
+const lanSrc = fs.readFileSync(path.join(here, "js/lan.js"), "utf8");
+const css = fs.readFileSync(path.join(here, "app.css"), "utf8");
 const ftl = fs.readFileSync(path.join(root, "locales/en.ftl"), "utf8");
+
+function stripModule(source) {
+  return source
+    .replace(/^import\s+[\s\S]*?from\s+["'][^"']+["'];?\s*$/gm, "")
+    .replace(/^export\s+\{[^}]*\};?\s*$/gm, "")
+    .replace(/^export\s+(?=(?:async\s+)?function\b|const\b|let\b)/gm, "");
+}
 
 function sliceBetween(source, startMark, endMark) {
   const start = source.indexOf(startMark);
@@ -36,8 +45,25 @@ function stringsFromFtl(text) {
 }
 
 const strings = stringsFromFtl(ftl);
-const lets = app.slice(app.indexOf("let boot = null;"), app.indexOf("const DASH"));
-const logic = sliceBetween(app, "function t(", "function bindLan(");
+const lets = app.slice(app.indexOf("let boot = null;"), app.indexOf("\nfunction t("));
+const unitsModule = stripModule(unitsSrc)
+  .replace(/function stepAmount\(/, "function stepAmountForUnits(");
+const lanModule = stripModule(lanSrc)
+  .replace(/function lanChoiceReady\(/, "function lanChoiceReadyFor(")
+  .replace(/function lanExpiryLine\(/, "function lanExpiryLineFor(")
+  .replace(/function lanMain\(/, "function lanMainView(")
+  .replace(/function lanMessageFor\(/, "function lanMessageForDeps(")
+  .replace(/function lanPairCard\(/, "function lanPairCardFor(")
+  .replace(/function lanPreviewActions\(/, "function lanPreviewActionsView(")
+  .replace(/function lanRail\(/, "function lanRailView(")
+  .replace(/function lanStatusBlock\(/, "function lanStatusBlockFor(")
+  .replace(/function lanStatusText\(/, "function lanStatusTextFor(");
+const logic = [
+  stripModule(formatSrc),
+  unitsModule,
+  lanModule,
+  sliceBetween(app, "function t(", "function bindLan("),
+].join("\n");
 
 function chromeBin() {
   const listed = [process.env.CHROME_PATH, "google-chrome", "google-chrome-stable", "chromium", "chromium-browser"];

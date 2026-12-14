@@ -92,12 +92,13 @@ fn lower_camel(snake: &str) -> String {
 }
 
 struct CallSite {
+    file: String,
     line: usize,
     commands: Vec<String>,
     keys: Vec<String>,
 }
 
-fn call_sites(js: &str) -> Result<Vec<CallSite>, String> {
+fn call_sites(js: &str, file: &str) -> Result<Vec<CallSite>, String> {
     let mut sites = Vec::new();
     let mut i = 0usize;
     while i < js.len() {
@@ -120,9 +121,10 @@ fn call_sites(js: &str) -> Result<Vec<CallSite>, String> {
         if at_call(js, i) {
             let line = line_number(js, i);
             let open = i + "call".len();
-            let (commands, keys, next) = parse_call(js, open, line)?;
+            let (commands, keys, next) = parse_call(js, open, line, file)?;
             if !keys.is_empty() {
                 sites.push(CallSite {
+                    file: file.to_string(),
                     line,
                     commands,
                     keys,
@@ -134,9 +136,10 @@ fn call_sites(js: &str) -> Result<Vec<CallSite>, String> {
         if at_word(js, i, "invoke") && js[i + "invoke".len()..].starts_with('(') {
             let line = line_number(js, i);
             let open = i + "invoke".len();
-            let (commands, keys, next) = parse_call(js, open, line)?;
+            let (commands, keys, next) = parse_call(js, open, line, file)?;
             if !keys.is_empty() {
                 sites.push(CallSite {
+                    file: file.to_string(),
                     line,
                     commands,
                     keys,
@@ -154,6 +157,7 @@ fn parse_call(
     js: &str,
     open_paren: usize,
     line: usize,
+    file: &str,
 ) -> Result<(Vec<String>, Vec<String>, usize), String> {
     let mut i = skip_ws(js, open_paren + 1);
     if i >= js.len() || js[i..].starts_with(')') {
@@ -167,7 +171,7 @@ fn parse_call(
         return Ok((Vec::new(), Vec::new(), (i + 1).min(js.len())));
     }
     if !js[i..].starts_with(',') {
-        return Err(format!("app.js:{line} expected a comma after the command"));
+        return Err(format!("{file}:{line} expected a comma after the command"));
     }
     i = skip_ws(js, i + 1);
     if !js[i..].starts_with('{') {
@@ -179,7 +183,7 @@ fn parse_call(
     let commands = if keys.is_empty() {
         Vec::new()
     } else {
-        resolve_commands(js, expr_start, expr).map_err(|err| format!("app.js:{line} {err}"))?
+        resolve_commands(js, expr_start, expr).map_err(|err| format!("{file}:{line} {err}"))?
     };
     Ok((commands, keys, end + 1))
 }
@@ -771,9 +775,10 @@ fn split_top_level(src: &str, sep: char) -> Vec<&str> {
 
 fn expand_sites(
     js: &str,
+    file: &str,
     commands: &BTreeMap<String, Vec<String>>,
 ) -> Result<Vec<CallSite>, String> {
-    let mut sites = call_sites(js)?;
+    let mut sites = call_sites(js, file)?;
     for site in &mut sites {
         site.commands = commands_named(commands, &site.commands);
     }
@@ -781,11 +786,20 @@ fn expand_sites(
 }
 
 pub fn check_sources(rust: &str, js: &str) -> Result<(), String> {
+    check_source_files(rust, &[("app.js", js)])
+}
+
+pub fn check_source_files(rust: &str, files: &[(&str, &str)]) -> Result<(), String> {
     reject_snake_case_rename(rust)?;
     let commands = command_params(rust)?;
     let mut errors = Vec::new();
-    let sites = expand_sites(js, &commands)?;
-    if sites.len() < 40 && js.len() > 20_000 {
+    let mut sites = Vec::new();
+    let mut total_js_len = 0usize;
+    for (file, js) in files {
+        total_js_len += js.len();
+        sites.extend(expand_sites(js, file, &commands)?);
+    }
+    if sites.len() < 40 && total_js_len > 20_000 {
         errors.push(format!(
             "expected the window to call commands in many places, found {}",
             sites.len()
@@ -794,7 +808,8 @@ pub fn check_sources(rust: &str, js: &str) -> Result<(), String> {
     for site in sites {
         if site.commands.is_empty() {
             errors.push(format!(
-                "app.js:{} could not resolve a known command for keys [{}]",
+                "{}:{} could not resolve a known command for keys [{}]",
+                site.file,
                 site.line,
                 site.keys.join(", ")
             ));
@@ -803,7 +818,8 @@ pub fn check_sources(rust: &str, js: &str) -> Result<(), String> {
         for command in &site.commands {
             let Some(params) = commands.get(command) else {
                 errors.push(format!(
-                    "app.js:{line} calls `{command}`, which is not a #[tauri::command]",
+                    "{file}:{line} calls `{command}`, which is not a #[tauri::command]",
+                    file = site.file,
                     line = site.line
                 ));
                 continue;
@@ -812,12 +828,13 @@ pub fn check_sources(rust: &str, js: &str) -> Result<(), String> {
             for key in &site.keys {
                 if !expected.iter().any(|name| name == key) {
                     errors.push(format!(
-                        "app.js:{line} `{command}` key `{key}` is not a camelCase argument (expected {})",
+                        "{file}:{line} `{command}` key `{key}` is not a camelCase argument (expected {})",
                         if expected.is_empty() {
                             "no arguments".to_string()
                         } else {
                             expected.join(" or ")
                         },
+                        file = site.file,
                         line = site.line
                     ));
                 }
@@ -833,7 +850,35 @@ pub fn check_sources(rust: &str, js: &str) -> Result<(), String> {
 
 #[cfg(test)]
 mod tests {
-    use super::{check_sources, command_params, lower_camel};
+    use super::{check_source_files, check_sources, command_params, lower_camel};
+    use std::path::Path;
+
+    fn collect_js_files(dir: &Path, ui_root: &Path, out: &mut Vec<(String, String)>) {
+        let mut entries: Vec<_> = std::fs::read_dir(dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .collect();
+        entries.sort();
+        for path in entries {
+            if path.is_dir() {
+                collect_js_files(&path, ui_root, out);
+                continue;
+            }
+            let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+                continue;
+            };
+            if !name.ends_with(".js") || name.ends_with(".test.js") {
+                continue;
+            }
+            let rel = path
+                .strip_prefix(ui_root)
+                .unwrap_or(&path)
+                .to_string_lossy()
+                .replace('\\', "/");
+            let src = std::fs::read_to_string(&path).unwrap();
+            out.push((rel, src));
+        }
+    }
 
     #[test]
     fn camel_case_matches_tauri() {
@@ -908,7 +953,44 @@ mod tests {
             commands.get("export_bundle").map(Vec::as_slice),
             Some(["include_location".to_string()].as_slice())
         );
-        check_sources(rust, include_str!("../../ui/app.js")).unwrap();
+        let ui_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../ui");
+        let mut owned = vec![(
+            "app.js".to_string(),
+            std::fs::read_to_string(ui_dir.join("app.js")).unwrap(),
+        )];
+        let js_dir = ui_dir.join("js");
+        if js_dir.is_dir() {
+            collect_js_files(&js_dir, &ui_dir, &mut owned);
+        }
+        let refs: Vec<(&str, &str)> = owned
+            .iter()
+            .map(|(name, src)| (name.as_str(), src.as_str()))
+            .collect();
+        check_source_files(rust, &refs).unwrap();
+    }
+
+    #[test]
+    fn multi_file_sources_report_file_names() {
+        let rust = r#"
+            #[tauri::command]
+            fn export_bundle(state: tauri::State<'_, AppState>, include_location: Option<bool>) {}
+        "#;
+        let err = check_source_files(
+            rust,
+            &[
+                (
+                    "app.js",
+                    "call(\"export_bundle\", { includeLocation: true });",
+                ),
+                (
+                    "js/sync.js",
+                    "invoke(\"export_bundle\", { include_location: false });",
+                ),
+            ],
+        )
+        .unwrap_err();
+        assert!(err.contains("js/sync.js:1"), "{err}");
+        assert!(err.contains("includeLocation"), "{err}");
     }
 
     #[test]

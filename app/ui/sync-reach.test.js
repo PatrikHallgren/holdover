@@ -8,16 +8,26 @@ import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
+import { lanMessageFor } from "./js/lan.js";
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const root = path.join(here, "../..");
 const app = fs.readFileSync(path.join(here, "app.js"), "utf8");
+const formatSrc = fs.readFileSync(path.join(here, "js/format.js"), "utf8");
+const lanSrc = fs.readFileSync(path.join(here, "js/lan.js"), "utf8");
 const css = fs.readFileSync(path.join(here, "app.css"), "utf8");
 const ftl = fs.readFileSync(path.join(root, "locales/en.ftl"), "utf8");
 const bridge = fs.readFileSync(
   path.join(root, "app/src-tauri/gen/android/app/src/main/java/se/hallgren/holdover/PhoneBridge.kt"),
   "utf8",
 );
+
+function stripModule(source) {
+  return source
+    .replace(/^import\s+[\s\S]*?from\s+["'][^"']+["'];?\s*$/gm, "")
+    .replace(/^export\s+\{[^}]*\};?\s*$/gm, "")
+    .replace(/^export\s+(?=(?:async\s+)?function\b|const\b|let\b)/gm, "");
+}
 
 function sliceBetween(source, startMark, endMark) {
   const start = source.indexOf(startMark);
@@ -39,11 +49,22 @@ function stringsFromFtl(text) {
 }
 
 const strings = stringsFromFtl(ftl);
+const lanModule = stripModule(lanSrc)
+  .replace(/function lanChoiceReady\(/, "function lanChoiceReadyFor(")
+  .replace(/function lanExpiryLine\(/, "function lanExpiryLineFor(")
+  .replace(/function lanMain\(/, "function lanMainView(")
+  .replace(/function lanMessageFor\(/, "function lanMessageForDeps(")
+  .replace(/function lanPairCard\(/, "function lanPairCardFor(")
+  .replace(/function lanPreviewActions\(/, "function lanPreviewActionsView(")
+  .replace(/function lanRail\(/, "function lanRailView(")
+  .replace(/function lanStatusBlock\(/, "function lanStatusBlockFor(")
+  .replace(/function lanStatusText\(/, "function lanStatusTextFor(");
+
 const logic = [
-  sliceBetween(app, "function t(", "function touchUi("),
-  sliceBetween(app, "function tf(", "function shownUnit("),
-  sliceBetween(app, "function esc(", "async function call("),
-  sliceBetween(app, "function pairingSvg(", "function preferencesBody("),
+  stripModule(formatSrc),
+  lanModule,
+  sliceBetween(app, "function t(", "function units("),
+  sliceBetween(app, "function lanState(", "\nfunction preferencesBody("),
 ].join("\n");
 
 function chromeBin() {
@@ -89,7 +110,6 @@ function page() {
     let lanHold = null;
     let lanCode = "";
     let lanHost = "";
-    let lanPort = "";
     let lanName = "Oneplus13";
     let lanInclude = false;
     let lanChoices = {};
@@ -252,25 +272,20 @@ function render(html) {
 }
 
 test("sync status strings name the port, the miss, and an empty search", () => {
-  assert.match(app, /data-lan-self/);
-  assert.match(app, /tailscale/);
-  assert.match(app, /function lanErrorCode/);
+  assert.match(lanSrc, /data-lan-self/);
+  assert.match(lanSrc, /tailscale/);
+  assert.match(lanSrc, /export function lanErrorCode/);
   assert.match(ftl, /lan-sync-unreachable = /);
   assert.match(ftl, /lan-ready = Sync ready over Tailscale/);
   assert.match(ftl, /lan-need-tailscale = /);
   assert.doesNotMatch(app, /lan-firewall/);
+  assert.doesNotMatch(lanSrc, /lan-firewall/);
   assert.doesNotMatch(ftl, /ufw allow/);
-  assert.match(app, /view\.detail/);
-  const messages = stringsFromFtl(ftl);
-  const t = (key) => messages[key] || key;
-  const lanMessageFor = new Function(
-    "t",
-    `${sliceBetween(app, "function lanMessageFor(", "function lanMessage(")}\nreturn lanMessageFor;`,
-  )(t);
+  assert.match(lanSrc, /view\.detail/);
   const shown = lanMessageFor({
     code: "sync-unreachable",
     detail: "tried 100.64.0.2:43720 refused",
-  });
+  }, { strings });
   assert.match(shown, /100\.64\.0\.2:43720 refused/);
   assert.match(shown, /Could not reach that Holdover over Tailscale/);
   assert.match(ftl, /lan-sync-reaching = /);
