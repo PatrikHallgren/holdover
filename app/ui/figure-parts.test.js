@@ -1,23 +1,14 @@
-// Loads figureParts from app.js. A copied function would not catch a regression
-// in the file the window actually runs.
+// Imports figureParts, figureShown, figureSign directly from js/format.js.
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import path from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
+import { figureParts, figureShown, figureSign } from "./js/format.js";
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const app = fs.readFileSync(path.join(here, "app.js"), "utf8");
-
-function loadFigures(source) {
-  const start = source.indexOf("function figureParts(");
-  const end = source.indexOf("\nfunction readoutHtml", start);
-  assert.ok(start >= 0 && end > start, "figureParts is in app.js");
-  const body = source.slice(start, end);
-  return new Function(`${body}\nreturn { figureParts, figureShown, figureSign };`)();
-}
-
-const { figureParts, figureShown, figureSign } = loadFigures(app);
+const formatSrc = fs.readFileSync(path.join(here, "js/format.js"), "utf8");
 
 test("hold figures keep every digit at 10 and above", () => {
   assert.deepEqual(figureParts({ primary: "17" }), { sign: "", num: "17", unit: "" });
@@ -109,20 +100,24 @@ function hyphenIsRange(body) {
 }
 
 test("no other UI character class uses an unescaped +-− range", () => {
-  const files = fs.readdirSync(here).filter((name) => name.endsWith(".js"));
+  const jsFiles = [
+    ...fs.readdirSync(here).filter((name) => name.endsWith(".js")).map((name) => path.join(here, name)),
+    ...fs.readdirSync(path.join(here, "js")).filter((name) => name.endsWith(".js")).map((name) => path.join(here, "js", name)),
+  ];
   const bad = [];
-  files.forEach((name) => {
-    const source = fs.readFileSync(path.join(here, name), "utf8");
+  jsFiles.forEach((fullPath) => {
+    const source = fs.readFileSync(fullPath, "utf8");
+    const rel = path.relative(here, fullPath);
     characterClasses(source).forEach((body) => {
-      if (hyphenIsRange(body)) bad.push(`${name}: [${body}]`);
+      if (hyphenIsRange(body)) bad.push(`${rel}: [${body}]`);
     });
   });
   assert.deepEqual(bad, []);
-  assert.match(app, /\[\+\\-\\u2212\]/);
+  assert.match(formatSrc, /\[\+\\-\\u2212\]/);
 });
 
 test("a selected target row uses aria-selected and the badge uses the text colour", () => {
-  const css = fs.readFileSync(path.join(here, "holdover-b.css"), "utf8");
+  const css = fs.readFileSync(path.join(here, "app.css"), "utf8");
   assert.match(app, /data-target-list=.*aria-selected/);
   assert.match(app, /ho-badge warn/);
   assert.doesNotMatch(css, /\.ho-list \[aria-selected="true"\] \.ho-badge[^{]*\{[^}]*var\(--warning\)/);

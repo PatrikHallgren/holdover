@@ -1,14 +1,37 @@
-const CYCLES = {
-  length: ["m", "yd", "ft", "cm", "mm", "in"],
-  mass: ["g", "gr", "kg", "lb", "oz"],
-  velocity: ["mps", "fps", "mph", "km/h", "kn"],
-  temperature: ["C", "F", "K"],
-  pressure: ["hPa", "inHg", "mmHg", "psi", "mbar"],
-  angle: ["mrad", "MOA", "IPHY", "cm@100m", "deg"],
-  energy: ["J", "ftlb"],
-};
-const ANGULAR = ["mrad", "MOA", "IPHY", "cm@100m", "clicks"];
-const PRESETS = ["metric", "us", "custom"];
+import { attachSteppers } from "./ho-stepper.js";
+import {
+  dirGlyph, editionDate, errorText, esc, figureParts, figureShown, figureSign,
+  fixedDisplay, groupDigits, isoAgeSeconds, localDate, prettyPhrase, signed,
+  tFrom, tfFrom,
+} from "./js/format.js";
+import {
+  ANGULAR, CYCLES, PRESETS, directed, formatDelta, formatLocal, mmNumber,
+  parseLocal, shownUnit, stepAmount as stepAmountForUnits, stripTrailingUnit,
+  toCm, toSi,
+} from "./js/units.js";
+import {
+  call, downloadBase64, downloadPng, downloadSvg, downloadText, readFileBase64,
+} from "./js/io.js";
+import {
+  lanChoiceReady as lanChoiceReadyFor, lanErrorCode, lanExpiryLine as lanExpiryLineFor,
+  lanLiveCode, lanMain as lanMainView, lanMergeStatus, lanMessageFor as lanMessageForDeps,
+  lanNow, lanPairCard as lanPairCardFor, lanPreviewActions as lanPreviewActionsView,
+  lanRail as lanRailView, lanStatusBlock as lanStatusBlockFor,
+  lanStatusText as lanStatusTextFor, pairingSvg,
+} from "./js/lan.js";
+import {
+  chartCsv as chartCsvFor, clampPbrWindow, faceSvg as faceSvgFor,
+  flagHtml as flagHtmlFor, niceAxis, pbrExtent,
+  pbrPresetWindow as pbrPresetWindowFor, pbrVisible as pbrVisibleFor,
+  renderScaledChart, reticleSvg as reticleSvgFor, svgPoint,
+  targetLegend as targetLegendFor,
+} from "./js/charts.js";
+import {
+  freshGroup, groupAimImage as groupAimImageFor,
+  groupFromRecord as groupFromRecordFor, groupResultsHtml,
+  groupShotCount as groupShotCountFor, nearestMarker as nearestMarkerFor,
+  paintGroupCanvas, pointObject,
+} from "./js/groups.js";
 
 let boot = null;
 let page = "solve";
@@ -31,7 +54,6 @@ let equipKind = "rifle";
 let selectedId = "";
 let equipDraft = false;
 let restoreDoc = null;
-let restorePreview = null;
 let syncTab = "export";
 let syncFilter = "all";
 let lan = null;
@@ -39,7 +61,6 @@ let lanStamp = "";
 let lanHold = null;
 let lanCode = "";
 let lanHost = "";
-let lanPort = "";
 let lanName = "";
 let lanInclude = false;
 let lanChoices = {};
@@ -96,7 +117,6 @@ let reticleTimer = 0;
 let reticleScene = null;
 let reticleNotice = "";
 let targetNotice = "";
-let targetEdit = "";
 let reticleState = {
   id: "generic-mil-dot",
   mag: 10,
@@ -116,7 +136,7 @@ let reticleState = {
   page: "a4",
 };
 let chronoResult = null;
-let chronoForm = { shots: "", temperature: "15 C", label: "Chronograph", loadId: "", confirmSave: false, confirmMv: false };
+let chronoForm = { shots: "", temperature: "15 C", label: "Chronograph", loadId: "" };
 let weatherOffer = null;
 let weatherMessage = "";
 let weatherKind = "";
@@ -139,10 +159,9 @@ let chartSeq = 0;
 let impactSeq = 0;
 let reticleSeq = 0;
 let groupSeq = 0;
-const DASH = ["none", "7 4", "2 3", "9 3 2 3", "12 4", "1 3"];
 
 function t(key) {
-  return (boot && boot.strings && boot.strings[key]) || key;
+  return tFrom(boot && boot.strings, key);
 }
 
 function touchUi() {
@@ -150,38 +169,10 @@ function touchUi() {
 }
 
 function tf(key, vars) {
-  let text = t(key);
-  const data = vars || {};
-  text = text.replace(/\{\s*\$(\w+)\s*->\s*\[one\]\s*([\s\S]*?)\s*\*\[other\]\s*([\s\S]*?)\s*\}/g, (_, name, one, other) => {
-    const count = Number(data[name]);
-    return Math.abs(count) === 1 ? one : other;
-  });
-  return text.replace(/\{\s*\$(\w+)\s*\}/g, (_, name) => (data[name] == null ? "" : String(data[name])));
+  return tfFrom(boot && boot.strings, key, vars);
 }
 
-function shownUnit(unit) {
-  const raw = String(unit || "");
-  const key = raw.toLowerCase();
-  if (key === "mps") return "m/s";
-  if (key === "c") return "°C";
-  if (key === "f") return "°F";
-  return raw;
-}
-
-function esc(value) {
-  return String(value ?? "").replace(/[&<>"']/g, (ch) => ({
-    "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;",
-  })[ch]);
-}
-
-async function call(command, args) {
-  if (!window.__TAURI__ || !window.__TAURI__.core) {
-    throw new Error("This window is not running inside Holdover.");
-  }
-  // Argument names are camelCase. Tauri 2 renames bytes_base64 to bytesBase64.
-  // Fields inside body stay snake_case; that object is the library JSON.
-  return window.__TAURI__.core.invoke(command, args || {});
-}
+const lanDeps = { t, tf };
 
 function units() {
   return boot.settings.units;
@@ -326,29 +317,6 @@ function statusFooter(keys) {
 
 function emptyCta(messageKey) {
   return `<p class="ho-hint">${esc(t(messageKey))}</p><p><button type="button" class="ho-btn primary" data-go="equipment">${esc(t("empty-open-equipment"))}</button></p>`;
-}
-
-function localDate(iso) {
-  const date = new Date(iso);
-  if (Number.isNaN(date.getTime())) return String(iso || "");
-  return date.toLocaleDateString(undefined, { year: "numeric", month: "short", day: "numeric" });
-}
-
-function editionDate() {
-  return new Date().toLocaleDateString(undefined, { year: "numeric", month: "short", day: "numeric" });
-}
-
-function prettyPhrase(text) {
-  return String(text || "")
-    .replace(/\bmps\b/g, "m/s")
-    .replace(/(^|\s)C\b/g, "$1°C")
-    .replace(/(^|\s)F\b/g, "$1°F");
-}
-
-function fixedDisplay(text, digits) {
-  const number = Number(String(text ?? "").replace(",", "."));
-  if (!Number.isFinite(number)) return text == null || text === "" ? "—" : String(text);
-  return Math.abs(number).toFixed(digits);
 }
 
 function frame(opts) {
@@ -499,13 +467,6 @@ function agePhrase(seconds) {
   if (seconds < 3600) return t("weather-age-min").replace("{n}", String(Math.floor(seconds / 60)));
   if (seconds < 86400) return t("weather-age-h").replace("{n}", String(Math.floor(seconds / 3600)));
   return t("weather-age-d").replace("{n}", String(Math.floor(seconds / 86400)));
-}
-
-function isoAgeSeconds(text) {
-  const match = String(text).match(/^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2}):(\d{2})Z$/);
-  if (!match) return NaN;
-  const utc = Date.UTC(Number(match[1]), Number(match[2]) - 1, Number(match[3]), Number(match[4]), Number(match[5]), Number(match[6]));
-  return Math.max(0, Math.floor((Date.now() - utc) / 1000));
 }
 
 function airFieldsDiffer() {
@@ -1007,16 +968,6 @@ function hoQty(id, label, unit, dim, step, input) {
   </div>`;
 }
 
-function stripTrailingUnit(text, unit) {
-  const raw = String(text || "").trim();
-  const parts = raw.split(/\s+/);
-  if (parts.length < 2) return raw;
-  const tail = parts[parts.length - 1];
-  const aliases = new Set([String(unit || ""), shownUnit(unit), "mps", "m/s", "C", "°C", "F", "°F", "deg", "°"].filter(Boolean));
-  if (!aliases.has(tail)) return raw;
-  return parts.slice(0, -1).join(" ");
-}
-
 function stepSettings() {
   return {
     rangeStepSi: (parseLocal(boot.settings.range_step, "length", "m") || { si: 10 }).si,
@@ -1025,16 +976,7 @@ function stepSettings() {
 }
 
 function stepAmount(step, unit) {
-  const settings = stepSettings();
-  const rangeSteps = ["range", "zero_range", "compare-range", "reticle-range", "impact-range", "observe_range", "pbr-zero", "from", "to", "step"];
-  if (rangeSteps.includes(step)) return `${formatLocal(settings.rangeStepSi, "length", unit)} ${shownUnit(unit)}`;
-  if (step === "wind_speed" || step === "compare-wind") return `${formatLocal(settings.windStepSi, "velocity", unit)} ${shownUnit(unit)}`;
-  if (step === "inclination") return `${formatDelta(Math.PI / 180, "angle", unit)} ${shownUnit(unit)}`;
-  if (step === "temperature") return `${formatDelta(1, "temperature", unit)} ${shownUnit(unit)}`;
-  if (step === "pressure") return `${formatLocal(100, "pressure", unit)} ${shownUnit(unit)}`;
-  if (step === "humidity") return "5 %";
-  if (step === "target_speed") return `${formatLocal(0.5, "velocity", unit)} ${shownUnit(unit)}`;
-  return "1×";
+  return stepAmountForUnits(step, unit, stepSettings());
 }
 
 function recordField(record, name, label, dim, fallbackUnit) {
@@ -1048,18 +990,6 @@ function recordField(record, name, label, dim, fallbackUnit) {
     record[`${name}_display`],
     name === "zero_range" ? "zero_range" : ""
   );
-}
-
-function groupDigits(value, digits) {
-  const number = Number(value);
-  if (!Number.isFinite(number)) return value == null || value === "" ? "—" : String(value);
-  const text = digits == null ? String(Math.round(number * 10000) / 10000) : number.toFixed(digits);
-  const neg = text.startsWith("-");
-  const body = neg ? text.slice(1) : text;
-  const parts = body.split(".");
-  const grouped = parts[0].replace(/\B(?=(\d{3})+(?!\d))/g, "\u202f");
-  const frac = parts.length > 1 ? `.${parts[1]}` : "";
-  return `${neg ? "−" : ""}${grouped}${frac}`;
 }
 
 function holdClicks(hold) {
@@ -1076,40 +1006,6 @@ function exactAngular(hold) {
   const key = { moa: "moa", iphy: "iphy", "cm@100m": "cm_per_100m", clicks: "mrad" }[angular] || "mrad";
   const number = Number(hold[key]);
   return Number.isFinite(number) ? Math.abs(number).toFixed(4) : "";
-}
-
-function figureParts(hold) {
-  const primary = (hold && hold.primary) || "—";
-  // The hyphen is escaped. An unescaped "-" between "+" and "−" is a range
-  // that includes the digits, so the optional sign group ate the first digit.
-  const match = String(primary).match(/^([+\-\u2212]?)(\d+(?:[.,]\d+)?)\s*(.*)$/);
-  if (!match) return { sign: "", num: primary, unit: "" };
-  return { sign: match[1] || "", num: match[2], unit: match[3] || "" };
-}
-
-function figureDigits(unit) {
-  const text = String(unit || "").toLowerCase();
-  if (!text || text === "clicks") return 0;
-  if (text.includes("cm/100") || text.includes("cm@100")) return 1;
-  return 2;
-}
-
-function figureShown(hold) {
-  const parts = figureParts(hold);
-  const number = Number(String(parts.num).replace(",", "."));
-  if (!Number.isFinite(number)) return { num: parts.num, unit: parts.unit };
-  return { num: Math.abs(number).toFixed(figureDigits(parts.unit)), unit: parts.unit };
-}
-
-function dirGlyph(direction) {
-  return { UP: "▲", DOWN: "▼", LEFT: "◀", RIGHT: "▶" }[direction] || "";
-}
-
-function figureSign(hold) {
-  const sign = figureParts(hold).sign;
-  // A direction word already carries the sign. Clicks mode stores a signed
-  // count, so "-1" next to LEFT would read as a second minus.
-  return (hold && hold.direction) ? "" : (sign === "+" ? "" : sign);
 }
 
 function readoutHtml(hold) {
@@ -1990,7 +1886,6 @@ function bindPage() {
 }
 
 function wireSteppers(root) {
-  if (!window.attachSteppers) return;
   attachSteppers(root || document.getElementById("app"), {
     parse: parseLocal,
     format: formatLocal,
@@ -2227,19 +2122,6 @@ async function openCardPdf() {
   }
 }
 
-function downloadBase64(name, encoded) {
-  const binary = atob(encoded);
-  const bytes = new Uint8Array(binary.length);
-  for (let index = 0; index < binary.length; index += 1) bytes[index] = binary.charCodeAt(index);
-  const blob = new Blob([bytes], { type: "application/pdf" });
-  const url = URL.createObjectURL(blob);
-  const link = document.createElement("a");
-  link.href = url;
-  link.download = name;
-  link.click();
-  URL.revokeObjectURL(url);
-}
-
 function bindChart() {
   document.querySelectorAll("[data-chart-pane]").forEach((button) => button.addEventListener("click", () => {
     chartPane = button.dataset.chartPane;
@@ -2369,94 +2251,10 @@ function paintCharts(force) {
   chartPainting = false;
 }
 
-function legendItems() {
-  const series = (chartData.series || []).map((item, index) =>
-    `<span><i class="swatch swatch-${index % 6}"></i>${esc(item.label)}</span>`).join("");
-  const shade = chartData && chartData.transonic != null && chartData.transonic !== ""
-    ? `<span><i class="swatch transonic-swatch" title="${esc(t("chart-transonic"))}"></i>${esc(t("chart-transonic"))}</span>`
-    : "";
-  return series + shade;
-}
-
-function xLabelStride(count, plotW) {
-  if (count <= 2) return 1;
-  return Math.max(1, Math.ceil(52 / (plotW / (count - 1))));
-}
-
 function drawScaledChart(kind) {
-  const spec = chartData[kind];
-  const xAxis = chartData.x;
-  const yAxis = spec.axis;
-  const width = chartPaintWidth;
-  const height = width < 520 ? 248 : 286;
-  const padL = width < 420 ? 50 : 62;
-  const padR = 12;
-  const padT = 16;
-  const padB = 26;
-  const plotW = Math.max(40, width - padL - padR);
-  const plotH = Math.max(40, height - padT - padB);
-  const xSpan = (xAxis.max - xAxis.min) || 1;
-  const ySpan = (yAxis.max - yAxis.min) || 1;
-  const xOf = (value) => padL + (value - xAxis.min) / xSpan * plotW;
-  const yOf = (value) => padT + (yAxis.max - value) / ySpan * plotH;
-  chartGeom[kind] = {
-    padL, padT, plotW, plotH, width, height,
-    xMin: xAxis.min, xMax: xAxis.max, yMin: yAxis.min, yMax: yAxis.max,
-  };
-  const yKey = kind === "drop" ? "path" : kind === "wind" ? "windage" : kind;
-  const stride = xLabelStride(xAxis.ticks.length, plotW);
-  const last = xAxis.ticks.length - 1;
-  let marks = `<rect class="frame" x="${padL}" y="${padT}" width="${plotW.toFixed(1)}" height="${plotH.toFixed(1)}" fill="none" />`;
-  const transonic = chartData.transonic;
-  if (transonic !== null && transonic !== undefined && Number.isFinite(Number(transonic))) {
-    const x0 = Math.min(width - padR, Math.max(padL, xOf(Number(transonic))));
-    marks += `<rect class="transonic" x="${x0.toFixed(1)}" y="${padT}" width="${Math.max(0, width - padR - x0).toFixed(1)}" height="${plotH.toFixed(1)}" />`;
-  }
-  yAxis.ticks.forEach((tick, index) => {
-    const y = yOf(tick);
-    marks += `<line class="grid" x1="${padL}" x2="${(width - padR).toFixed(1)}" y1="${y.toFixed(1)}" y2="${y.toFixed(1)}" />`;
-    marks += `<text class="tick" fill="var(--text-secondary)" x="${padL - 8}" y="${(y + 4).toFixed(1)}" text-anchor="end">${esc(yAxis.labels[index])}</text>`;
-  });
-  xAxis.ticks.forEach((tick, index) => {
-    const x = xOf(tick);
-    marks += `<line class="grid" y1="${padT}" y2="${(height - padB).toFixed(1)}" x1="${x.toFixed(1)}" x2="${x.toFixed(1)}" />`;
-    const crowded = index === last - 1 && last % stride !== 0 && stride > 1;
-    if ((index % stride === 0 || index === last) && !crowded) {
-      const anchor = index === last ? "end" : index === 0 ? "start" : "middle";
-      const labelX = index === 0 ? padL : index === last ? width - padR : x;
-      marks += `<text class="tick" fill="var(--text-secondary)" x="${labelX.toFixed(1)}" y="${height - 6}" text-anchor="${anchor}">${esc(xAxis.labels[index])}</text>`;
-    }
-  });
-  const zeroY = yOf(0);
-  if (zeroY >= padT - 1 && zeroY <= height - padB + 1) {
-    marks += `<line class="zero" x1="${padL}" x2="${(width - padR).toFixed(1)}" y1="${zeroY.toFixed(1)}" y2="${zeroY.toFixed(1)}" />`;
-    if (spec.zero === "los" && width >= 420) {
-      marks += `<text class="zero-label" fill="var(--text-secondary)" x="${(width - padR - 4).toFixed(1)}" y="${Math.max(padT + 12, zeroY - 5).toFixed(1)}" text-anchor="end">${esc(t("chart-los"))}</text>`;
-    }
-  }
-  const paths = (chartData.series || []).map((item, index) => {
-    const d = (item.points || []).map((point, i) =>
-      `${i ? "L" : "M"}${xOf(point.range).toFixed(1)},${yOf(point[yKey]).toFixed(1)}`).join(" ");
-    return `<path d="${d}" fill="none" stroke="var(--chart-${index % 6})" stroke-width="2" stroke-dasharray="${DASH[index % DASH.length]}" /><circle class="dot hidden" data-dot="${index}" r="3.5" fill="var(--chart-${index % 6})" cx="0" cy="0" />`;
-  }).join("");
-  const title = kind === "drop" ? t("chart-drop") : kind === "wind" ? t("chart-wind") : t(kind);
-  const yTitle = kind === "drop"
-    ? `${spec.unit}, ${t("chart-above-los")}`
-    : kind === "wind"
-      ? `${spec.unit}, ${t("chart-wind-sign")}`
-      : `${spec.unit}`;
-  const clicks = spec.clicks_axis ? `<p class="hint">${esc(t("chart-clicks-axis"))}</p>` : "";
-  return `<section class="chart-block">
-    <h3>${esc(title)}</h3>
-    <p class="legend">${legendItems()}</p>
-    <p class="axis-title">${esc(yTitle)}</p>
-    <svg class="chart" data-chart="${kind}" data-ykey="${yKey}" viewBox="0 0 ${width} ${height}" role="img" tabindex="0" aria-label="${esc(title)}, ${esc(yTitle)}">
-      ${marks}${paths}<line class="cursor hidden" x1="0" x2="0" y1="${padT}" y2="${padT + plotH}" />
-    </svg>
-    <p class="axis-title">${esc(t("range"))} (${esc(xAxis.unit)})</p>
-    ${clicks}
-    <p class="readout" data-readout="${kind}"></p>
-  </section>`;
+  const { html, geom } = renderScaledChart(kind, chartData, chartPaintWidth, t);
+  chartGeom[kind] = geom;
+  return html;
 }
 
 function bindChartPointers() {
@@ -2595,23 +2393,6 @@ function writeReadouts() {
     }).filter(Boolean);
     node.textContent = `${fixedDisplay(range, 0)} ${shownUnit(chartData.x.unit)} — ${parts.join("  ·  ")}`;
   });
-}
-
-function directed(value, positive, negative, unit) {
-  const number = Number(value);
-  if (!Number.isFinite(number)) return "—";
-  const digits = Math.abs(number) >= 100 ? 1 : 2;
-  const text = Math.abs(number).toFixed(digits);
-  const word = Math.abs(number) < 1e-9 ? "" : (number > 0 ? positive : negative);
-  return `${word} ${text} ${shownUnit(unit)}`.trim();
-}
-
-function signed(value) {
-  if (!Number.isFinite(Number(value))) return "—";
-  const number = Number(value);
-  const abs = Math.abs(number);
-  const text = abs >= 100 ? String(Math.round(abs * 10) / 10) : String(Math.round(abs * 1000) / 1000);
-  return number < -1e-9 ? `−${text}` : text;
 }
 
 function bindEquipment() {
@@ -2812,8 +2593,8 @@ async function previewLibraryFile(event) {
   const csv = file.name.toLowerCase().endsWith(".csv") || text.trimStart().startsWith("format,schema_version");
   try {
     restoreDoc = csv ? { csv: text } : JSON.parse(text);
-    restorePreview = await call("import_library", { document: restoreDoc, commit: false, policy: "replace" });
-    preview.textContent = libraryPreviewText(restorePreview);
+    const previewData = await call("import_library", { document: restoreDoc, commit: false, policy: "replace" });
+    preview.textContent = libraryPreviewText(previewData);
     document.getElementById("restore-commit").classList.remove("hidden");
     document.getElementById("restore-merge").classList.remove("hidden");
   } catch (error) {
@@ -2966,17 +2747,6 @@ function bundleHasWork() {
 
 function bundleCanApply() {
   return !!(bundlePreview && bundleBytes && bundleHasWork() && !bundleConflictsOpen());
-}
-
-function errorText(error) {
-  if (typeof error === "string") return error;
-  if (error && typeof error.message === "string" && error.message) return error.message;
-  try {
-    const text = JSON.stringify(error);
-    return text == null ? String(error) : text;
-  } catch (ignored) {
-    return String(error);
-  }
 }
 
 function explainBundle(error) {
@@ -3135,47 +2905,16 @@ async function applyBundle() {
   }
 }
 
-// qrcode 0.14 starts the picture with <?xml ...?>. A check for "<svg" at the
-// first character drops the picture and leaves only the text.
-function pairingSvg(raw) {
-  let text = String(raw || "").replace(/^\uFEFF/, "").trim();
-  text = text.replace(/^<\?xml\b[^?]*\?>\s*/i, "");
-  text = text.replace(/^<!doctype\b[^>]*>\s*/i, "");
-  if (!/^<svg\b[^>]*>[\s\S]*<\/svg>$/i.test(text)) return "";
-  if ((text.match(/<svg\b/gi) || []).length !== 1) return "";
-  if (/<script\b|<\/script|foreignObject|<\?|<!|javascript:|on[a-z]+\s*=/i.test(text)) return "";
-  const tags = text.match(/<\/?[a-zA-Z0-9:-]+/g) || [];
-  const names = tags.map((tag) => tag.replace(/^<\/?/, "").toLowerCase());
-  if (names.some((name) => name !== "svg" && name !== "rect" && name !== "path")) return "";
-  return text;
-}
-
-function lanNow() {
-  return Math.floor(Date.now() / 1000);
-}
-
-function lanClock(unix) {
-  const date = new Date(Number(unix) * 1000);
-  const pad = (value) => String(value).padStart(2, "0");
-  return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())} ${pad(date.getHours())}:${pad(date.getMinutes())}`;
+function lanState() {
+  return { lan, lanName, lanCode, lanHost, lanInclude, lanChoices };
 }
 
 function lanExpiryLine(expires, nowSec) {
-  const left = Number(expires) - Number(nowSec);
-  if (!(Number(expires) > 0) || left <= 0) return t("lan-pair-expired");
-  const minutes = Math.max(1, Math.ceil(left / 60));
-  return tf("lan-expires", { time: lanClock(expires), minutes });
+  return lanExpiryLineFor(expires, nowSec, lanDeps);
 }
 
 function lanMessageFor(view) {
-  const code = view && view.code;
-  if (!code) return (view && view.mode === "done") ? t("lan-applied") : "";
-  const key = "lan-" + String(code).replace(/_/g, "-");
-  const text = t(key);
-  let message = text === key ? String(code) : text;
-  const detail = view && view.detail ? String(view.detail) : "";
-  if (detail) message += " " + detail;
-  return message;
+  return lanMessageForDeps(view, lanDeps);
 }
 
 function lanMessage() {
@@ -3183,180 +2922,31 @@ function lanMessage() {
 }
 
 function lanStatusText(view) {
-  const current = view || {};
-  if (current.mode === "done" && !current.code) return t("lan-applied");
-  const failure = lanMessageFor(current);
-  if (failure) return failure;
-  if (current.mode === "joining") return t(current.message === "awaiting" ? "lan-awaiting" : "lan-reaching");
-  if (current.mode === "paired") return tf("lan-paired", { name: current.message || "" });
-  if (current.message === "sync-reaching") return t("lan-sync-reaching");
-  if (current.message === "sync-serving") return t("lan-sync-serving");
-  if (current.message === "sync-applying") return t("lan-sync-applying");
-  if (current.mode === "listen") return "";
-  if (current.message === "reading") return t("lan-reading");
-  if (current.message === "photo-ready") return t("lan-photo-ready");
-  return "";
-}
-
-function lanSelf(view) {
-  const tails = (view && view.tailscale) || [];
-  const port = String((view && view.listen_port) || 43720);
-  if (!tails.length) {
-    const key = view && view.tailscale_ipv6 ? "lan-tailscale-ipv6" : "lan-no-tailscale";
-    return `<p class="error" role="alert" data-lan-self>${esc(t(key))}</p>`;
-  }
-  if (!(view && view.listening)) return "";
-  const name = (view && view.name) || "";
-  const where = name ? name + "/" + tails.join(", ") : tails.join(", ");
-  return `<p class="ho-hint" data-lan-self>${esc(tf("lan-ready", { where, port }))}</p>`;
-}
-
-function lanErrorCode(text) {
-  const raw = String(text || "");
-  const match = raw.match(/[a-z0-9-]+/);
-  return (match ? match[0] : raw).replace(/^lan-/, "");
+  return lanStatusTextFor(view, lanDeps);
 }
 
 function lanStatusBlock(view) {
-  const text = lanStatusText(view);
-  if (!text) return "";
-  const failure = view && view.mode !== "done" && lanMessageFor(view);
-  const role = failure ? "alert" : "status";
-  return `<p class="${failure ? "error" : "ho-hint"}" data-lan-status="${role}" role="${role}">${esc(text)}</p>`;
-}
-
-function lanLiveCode(fieldValue) {
-  return String(fieldValue == null ? "" : fieldValue).trim();
-}
-
-function lanMergeStatus(hub, hold) {
-  const next = Object.assign({}, hub || {});
-  if (!hold || !hold.token) return next;
-  if (next.code || next.message || next.mode === "joining" || next.mode === "paired") return next;
-  if (hold.kind === "code") next.code = hold.token;
-  else next.message = hold.token;
-  return next;
+  return lanStatusBlockFor(view, lanDeps);
 }
 
 function lanPairCard(view, nowSec) {
-  const current = view || {};
-  const url = String(current.offer_url || "");
-  const svg = pairingSvg(current.offer_svg);
-  const expires = Number(current.expires) || 0;
-  const now = Number(nowSec) || 0;
-  const failure = current.mode === "done" ? "" : lanMessageFor(current);
-  const expired = current.code === "pair-expired" || (url && expires > 0 && now >= expires);
-  if (expired) {
-    return `<section class="ho-pair" aria-labelledby="lan-qr-title"><h2 id="lan-qr-title">${esc(t("lan-qr"))}</h2><p class="error" role="alert">${esc(failure || t("lan-pair-expired"))}</p></section>`;
-  }
-  if (!url && !svg) return "";
-  const picture = svg
-    ? `<div class="ho-qr"><img class="pair-qr-img" src="data:image/svg+xml;charset=utf-8,${encodeURIComponent(svg)}" alt="${esc(t("lan-qr"))}" /></div>`
-    : `<p class="error" role="alert">${esc(t("lan-qr-failed"))}</p>`;
-  const alert = failure ? `<p class="error" role="alert">${esc(failure)}</p>` : "";
-  const expiry = expires
-    ? `<p class="ho-hint" id="lan-expiry">${esc(lanExpiryLine(expires, now))}</p>`
-    : `<p class="ho-hint" id="lan-expiry">${esc(t("lan-pair-tip"))}</p>`;
-  const fallback = url
-    ? `<div class="ho-field"><div class="head"><label for="lan-offer-text">${esc(t("lan-text-code"))}</label></div><p class="ho-hint">${esc(t("lan-text-fallback"))}</p><textarea id="lan-offer-text" class="ho-pair-fallback" readonly rows="3" spellcheck="false" autocomplete="off">${esc(url)}</textarea></div><button type="button" class="ho-btn" id="lan-copy-code">${esc(t("lan-copy"))}</button>`
-    : "";
-  return `<section class="ho-pair" aria-labelledby="lan-qr-title"><h2 id="lan-qr-title">${esc(t("lan-qr"))}</h2>${expiry}${alert}${picture}${fallback}</section>`;
+  return lanPairCardFor(view, nowSec, lanDeps);
 }
 
 function lanRail() {
-  const view = lan || {};
-  const peers = (view.peers || []).map((peer) => `<li><span>${esc(peer.name || peer.device_id || "")}</span> <button type="button" class="ho-btn" data-lan-use="${esc(peer.spki)}">${esc(t("lan-sync"))}</button> <button type="button" class="ho-btn" data-lan-forget="${esc(peer.spki)}">${esc(t("lan-forget"))}</button></li>`).join("");
-  const pending = view.pending_name
-    ? `<p>${esc(t("lan-pending"))}: ${esc(view.pending_name)}</p>
-       <p class="ho-hint">${esc(t("lan-fingerprint"))}: ${esc(view.pending_fingerprint || "")}</p>
-       <div class="btnrow">
-         <button type="button" class="ho-btn primary" id="lan-accept">${esc(t("lan-accept"))}</button>
-         <button type="button" class="ho-btn" id="lan-reject">${esc(t("lan-reject"))}</button>
-       </div>`
-    : "";
-  return `${pending}
-    ${lanSelf(view)}
-    ${lanStatusBlock(view)}
-    ${peers ? `<section class="ho-peers"><h3>${esc(t("lan-peers"))}</h3><ul class="ho-list">${peers}</ul></section>` : ""}
-    <div class="ho-field"><div class="head"><label for="lan-name">${esc(t("lan-name"))}</label></div>
-      <input id="lan-name" value="${esc(lanName || view.name || "")}" maxlength="40" title="${esc(t("lan-name-tip"))}" />
-    </div>
-    <button type="button" class="ho-btn" id="lan-save-name" title="${esc(t("lan-name-tip"))}">${esc(t("lan-save-name"))}</button>
-    <button type="button" class="ho-btn primary" id="lan-pair" title="${esc(t("lan-pair-tip"))}">${esc(t("lan-pair"))}</button>
-    ${view.offer_url && pairingSvg(view.offer_svg) ? `<p class="ho-hint">${esc(t("lan-code-shown"))}</p>` : ""}
-    <div class="ho-field"><div class="head"><label for="lan-code">${esc(t("lan-code"))}</label></div>
-      <input id="lan-code" value="${esc(lanCode)}" title="${esc(t("lan-code-tip"))}" />
-    </div>
-    <button type="button" class="ho-btn" id="lan-join">${esc(t("lan-join"))}</button>
-    <div class="ho-field" title="${esc(t("lan-photo-tip"))}"><div class="head"><label id="lan-photo-label">${esc(t("lan-photo"))}</label></div>
-      <p class="ho-hint">${esc(t("lan-photo-tip"))}</p>
-      <div class="btnrow">
-        <button type="button" class="ho-btn" id="lan-photo-open">${esc(t("lan-photo-choose"))}</button>
-        <button type="button" class="ho-btn" id="lan-photo-camera">${esc(t("lan-photo-camera"))}</button>
-      </div>
-      <input id="lan-photo" class="ho-file-hidden" type="file" accept="image/jpeg,image/png,.jpg,.jpeg,.png" aria-labelledby="lan-photo-label" />
-      <input id="lan-photo-capture" class="ho-file-hidden" type="file" accept="image/*" capture="environment" aria-label="${esc(t("lan-photo-camera"))}" />
-    </div>
-    <div class="ho-field"><div class="head"><label for="lan-host">${esc(t("lan-address"))}</label></div>
-      <input id="lan-host" value="${esc(lanHost)}" title="${esc(t("lan-address-tip"))}" />
-    </div>
-    <label class="ho-check"><input type="checkbox" id="lan-include" title="${esc(t("lan-include-tip"))}" ${lanInclude ? "checked" : ""} /> ${esc(t("lan-include"))}</label>
-    ${view.mode === "preview" ? "" : `<button type="button" class="ho-btn" id="lan-stop">${esc(t("lan-stop"))}</button>`}`;
+  return lanRailView(lanState(), lanDeps);
 }
 
 function lanPreviewActions() {
-  const rows = (lan && lan.preview && lan.preview.rows) || [];
-  const unresolved = rows.some((row) => row.status === "conflict" && !lanChoiceReady(row));
-  return `<button type="button" class="ho-btn" id="lan-stop">${esc(t("lan-stop"))}</button>
-    <button type="button" class="ho-btn primary" id="lan-apply" title="${esc(t("lan-apply-tip"))}" ${unresolved ? "disabled" : ""}>${esc(t("lan-apply"))}</button>`;
+  return lanPreviewActionsView(lanState(), lanDeps);
 }
 
 function lanMain() {
-  const rows = (lan && lan.preview && lan.preview.rows) || [];
-  if (!rows.length && !(lan && lan.mode === "preview")) {
-    const card = lanPairCard(lan || {}, lanNow());
-    const status = lanStatusBlock(lan);
-    if (card) {
-      if (status && !card.includes("role=\"alert\"") && !card.includes("role=\"status\"")) return status + card;
-      return card;
-    }
-    return status || `<p class="ho-hint">${esc(t("lan-intro"))}</p>`;
-  }
-  const body = rows.map((row) => {
-    const conflicts = row.conflicts || [];
-    const choice = lanChoices[row.id] || {};
-    let controls = "";
-    if (row.status === "conflict" && conflicts.length) {
-      controls = conflicts.map((field) => {
-        const picked = choice.fields && choice.fields[field.field];
-        return `<div><span>${esc(field.field)}</span>
-          <button type="button" data-lan-field="${esc(field.field)}" data-id="${esc(row.id)}" data-side="mine" aria-pressed="${picked === "mine"}">${esc(t("sync-keep-mine"))}: ${esc(field.local)}</button>
-          <button type="button" data-lan-field="${esc(field.field)}" data-id="${esc(row.id)}" data-side="theirs" aria-pressed="${picked === "theirs"}">${esc(t("sync-take-theirs"))}: ${esc(field.remote)}</button>
-        </div>`;
-      }).join("");
-    } else if (row.status === "conflict") {
-      controls = ["keep-mine", "take-theirs"].concat(row.keep_both ? ["keep-both"] : []).map((id) => {
-        return `<button type="button" data-lan-choice="${esc(id)}" data-id="${esc(row.id)}" aria-pressed="${choice.choice === id}">${esc(t("sync-" + id))}</button>`;
-      }).join("");
-    } else if (row.push) {
-      controls = esc(t("lan-send"));
-    } else if (row.status === "new") {
-      controls = esc(t("lan-receive"));
-    }
-    return `<tr><td class="text">${esc(t("equip-" + row.kind) === "equip-" + row.kind ? row.kind : t("equip-" + row.kind))}</td><td class="text">${esc(t("sync-status-" + row.status))}</td><td class="text">${esc(row.label || "")}</td><td class="text">${controls}</td></tr>`;
-  }).join("");
-  const unresolved = rows.some((row) => row.status === "conflict" && !lanChoiceReady(row));
-  return `<table class="ho-table"><thead><tr><th class="text">${esc(t("archive-kind"))}</th><th class="text">${esc(t("sync-filter"))}</th><th class="text">${esc(t("label"))}</th><th class="text"></th></tr></thead><tbody>${body}</tbody></table>
-    ${unresolved ? `<p class="ho-hint">${esc(t("lan-unresolved"))}</p>` : rows.length ? "" : `<p class="ho-hint">${esc(t("lan-nothing"))}</p>`}`;
+  return lanMainView(lanState(), lanDeps);
 }
 
 function lanChoiceReady(row) {
-  const choice = lanChoices[row.id];
-  if (!choice) return false;
-  if ((row.conflicts || []).length) {
-    return (row.conflicts || []).every((field) => choice.fields && choice.fields[field.field]);
-  }
-  return !!choice.choice;
+  return lanChoiceReadyFor(row, lanChoices);
 }
 
 function bindLan() {
@@ -3536,19 +3126,6 @@ async function lanAct(body) {
     lanStamp = "";
     render();
   }
-}
-
-function readFileBase64(file) {
-  return new Promise((resolve, reject) => {
-    const reader = new FileReader();
-    reader.onload = () => {
-      const text = String(reader.result || "");
-      const comma = text.indexOf(",");
-      resolve(comma >= 0 ? text.slice(comma + 1) : text);
-    };
-    reader.onerror = () => reject(reader.error || new Error("bundle-corrupt"));
-    reader.readAsDataURL(file);
-  });
 }
 
 function preferencesBody(patch) {
@@ -3778,61 +3355,6 @@ async function runSolve() {
     solveError = `${t("last-valid")} ${err}`;
     paintSolve();
   }
-}
-
-function parseLocal(text, dim, unit) {
-  const raw = String(text || "").trim().replace("−", "-");
-  if (!raw) return null;
-  const match = raw.match(/^([+-]?(?:\d+(?:[.,]\d+)?|\d*[.,]\d+))\s*(.*)$/);
-  if (!match) return null;
-  const value = Number(match[1].replace(",", "."));
-  if (!Number.isFinite(value)) return null;
-  const suffix = (match[2] || "").replace(/[°·\s]/g, "").toLowerCase();
-  const si = toSi(value, dim, suffix || unit);
-  if (!Number.isFinite(si)) return null;
-  return { si, bare: !suffix };
-}
-
-function toSi(value, dim, unit) {
-  const u = String(unit || "").toLowerCase();
-  if (dim === "temperature") {
-    if (u === "f") return (value - 32) * 5 / 9;
-    if (u === "k") return value - 273.15;
-    if (u === "c" || u === "") return value;
-    return NaN;
-  }
-  const factors = {
-    m: 1, mm: 0.001, cm: 0.01, in: 0.0254, ft: 0.3048, yd: 0.9144,
-    g: 0.001, kg: 1, gr: 0.00006479891, lb: 0.45359237, oz: 0.028349523125,
-    mps: 1, "m/s": 1, fps: 0.3048, mph: 0.44704, "km/h": 1000 / 3600, kn: 1852 / 3600,
-    hpa: 100, mbar: 100, inhg: 3386.389, mmhg: 3386.389 / 25.4, psi: 6894.757293168361, pa: 1,
-    mrad: 0.001, mil: 0.001, moa: Math.PI / (180 * 60), deg: Math.PI / 180,
-    iphy: 0.001 / 3.6, "cm@100m": 0.0001, "cm/100m": 0.0001,
-    j: 1, ftlb: 0.3048 * 0.45359237 * 9.80665,
-  };
-  if (!Object.prototype.hasOwnProperty.call(factors, u)) return NaN;
-  return value * factors[u];
-}
-
-function formatDelta(si, dim, unit) {
-  if (dim === "temperature") {
-    const shown = String(unit || "").toLowerCase() === "f" ? si * 9 / 5 : si;
-    return String(Math.round(shown * 10000) / 10000);
-  }
-  return formatLocal(si, dim, unit);
-}
-
-function formatLocal(si, dim, unit) {
-  let shown = si;
-  const u = String(unit || "").toLowerCase();
-  if (dim === "temperature") {
-    if (u === "f") shown = si * 9 / 5 + 32;
-    else if (u === "k") shown = si + 273.15;
-  } else {
-    const back = toSi(1, dim, unit);
-    if (back) shown = si / back;
-  }
-  return String(Math.round(shown * 10000) / 10000);
 }
 
 document.addEventListener("keydown", (event) => {
@@ -4093,97 +3615,8 @@ function applyCardPage(data) {
   else delete document.documentElement.dataset.cardPage;
 }
 
-function downloadText(name, text, type) {
-  const blob = new Blob([text], { type });
-  const url = URL.createObjectURL(blob);
-  const link = document.createElement("a");
-  link.href = url;
-  link.download = name;
-  link.click();
-  URL.revokeObjectURL(url);
-}
-
-function downloadSvg(name) {
-  const host = document.getElementById("chart-body") || document.getElementById("impact-body");
-  if (!host) return;
-  const svgs = [...host.querySelectorAll("svg")];
-  if (!svgs.length) return;
-  const serializer = new XMLSerializer();
-  if (svgs.length === 1) {
-    const clone = svgs[0].cloneNode(true);
-    clone.setAttribute("xmlns", "http://www.w3.org/2000/svg");
-    downloadText(name, serializer.serializeToString(clone), "image/svg+xml");
-    return;
-  }
-  let y = 0;
-  let maxW = 0;
-  const parts = svgs.map((node) => {
-    const box = node.viewBox && node.viewBox.baseVal;
-    const w = (box && box.width) || node.clientWidth || 640;
-    const h = (box && box.height) || node.clientHeight || 286;
-    maxW = Math.max(maxW, w);
-    const clone = node.cloneNode(true);
-    clone.setAttribute("x", "0");
-    clone.setAttribute("y", String(y));
-    clone.setAttribute("width", String(w));
-    clone.setAttribute("height", String(h));
-    y += h + 16;
-    return serializer.serializeToString(clone);
-  });
-  const totalH = Math.max(1, y - 16);
-  downloadText(
-    name,
-    `<svg xmlns="http://www.w3.org/2000/svg" width="${maxW}" height="${totalH}" viewBox="0 0 ${maxW} ${totalH}">${parts.join("")}</svg>`,
-    "image/svg+xml",
-  );
-}
-
-function downloadPng(name, selector) {
-  const svg = document.querySelector(selector || "#chart-body svg");
-  if (!svg) return;
-  const xml = new XMLSerializer().serializeToString(svg);
-  const blob = new Blob([xml], { type: "image/svg+xml" });
-  const url = URL.createObjectURL(blob);
-  const image = new Image();
-  image.onload = () => {
-    const canvas = document.createElement("canvas");
-    const box = svg.viewBox.baseVal;
-    canvas.width = Math.max(1, box.width || svg.clientWidth || 800);
-    canvas.height = Math.max(1, box.height || svg.clientHeight || 400);
-    const context = canvas.getContext("2d");
-    context.fillStyle = "#ffffff";
-    context.fillRect(0, 0, canvas.width, canvas.height);
-    context.drawImage(image, 0, 0, canvas.width, canvas.height);
-    URL.revokeObjectURL(url);
-    const link = document.createElement("a");
-    link.href = canvas.toDataURL("image/png");
-    link.download = name;
-    link.click();
-  };
-  image.src = url;
-}
-
 function chartCsv() {
-  const csvCell = (value) => {
-    const text = value == null ? "" : String(value);
-    return /[",\r\n]/.test(text) ? `"${text.replace(/"/g, '""')}"` : text;
-  };
-  const series = chartData.series || [];
-  const header = ["Range"];
-  series.forEach((item) => {
-    ["path", "windage", "velocity", "energy", "tof", "mach"].forEach((key) => header.push(`${item.label} ${key}`));
-  });
-  const count = series[0] && series[0].points ? series[0].points.length : 0;
-  const lines = [header.map(csvCell).join(",")];
-  for (let index = 0; index < count; index += 1) {
-    const cells = [series[0].points[index].range];
-    series.forEach((item) => {
-      const point = item.points[index] || {};
-      cells.push(point.path, point.windage, point.velocity, point.energy, point.tof, point.mach);
-    });
-    lines.push(cells.map(csvCell).join(","));
-  }
-  return lines.join("\n");
+  return chartCsvFor(chartData);
 }
 
 async function buildImpact(ids) {
@@ -4336,122 +3769,12 @@ function pbrRangeLabel(metres, unit) {
   return `${text} ${unit}`;
 }
 
-function pbrExtent(data) {
-  const samples = data.samples || [];
-  if (!samples.length) {
-    const x = data.x || { min: 0, max: 1 };
-    return { min: Number(x.min) || 0, max: Number(x.max) || 1 };
-  }
-  const min = Number(samples[0].range) || 0;
-  const max = Number(samples[samples.length - 1].range) || min + 1;
-  return { min, max: Math.max(max, min + 1e-6) };
-}
-
 function pbrPresetWindow(data) {
-  const extent = pbrExtent(data);
-  if (pbrSpan === "zone") {
-    const unit = (data.x && data.x.unit) || data.length_unit || "m";
-    const factor = toSi(1, "length", unit) || 1;
-    const near = Number(data.near_m);
-    const far = Number(data.far_m);
-    if (Number.isFinite(near) && Number.isFinite(far) && far > near) {
-      const pad = (far - near) * 0.08;
-      const min = Math.max(0, near - pad) / factor;
-      const max = (far + pad) / factor;
-      return { min: Math.max(extent.min, min), max: Math.min(extent.max, Math.max(min + 1, max)) };
-    }
-  }
-  if (pbrSpan !== "300" && pbrSpan !== "800") return extent;
-  const unit = (data.x && data.x.unit) || "m";
-  const shown = Number(pbrSpan) / (toSi(1, "length", unit) || 1);
-  return { min: extent.min, max: Math.min(extent.max, Math.max(extent.min + 1, shown)) };
-}
-
-function clampPbrWindow(min, max, extent) {
-  const full = Math.max(extent.max - extent.min, 1e-6);
-  let span = max - min;
-  const minSpan = Math.max(full * 0.02, 1e-3);
-  if (!Number.isFinite(span) || span < minSpan) span = minSpan;
-  if (span > full) span = full;
-  let start = min;
-  if (start < extent.min) start = extent.min;
-  if (start + span > extent.max) start = extent.max - span;
-  return { min: start, max: start + span };
+  return pbrPresetWindowFor(data, pbrSpan);
 }
 
 function pbrVisible(data) {
-  const extent = pbrExtent(data);
-  if (pbrWindow) return clampPbrWindow(pbrWindow.min, pbrWindow.max, extent);
-  return clampPbrWindow(pbrPresetWindow(data).min, pbrPresetWindow(data).max, extent);
-}
-
-function tickDecimals(step) {
-  let scaled = step;
-  let decimals = 0;
-  while (decimals < 8 && Math.abs(scaled - Math.round(scaled)) > 1e-6) {
-    scaled *= 10;
-    decimals += 1;
-  }
-  return decimals;
-}
-
-function snapTick(value, step) {
-  const scale = 10 ** tickDecimals(step);
-  return Math.round(value * scale) / scale;
-}
-
-function formatTick(value, step) {
-  const snapped = snapTick(value, step);
-  if (!Number.isFinite(snapped) || Math.abs(snapped) < Math.max(Math.abs(step), 1) * 1e-9) return "0";
-  let text = snapped.toFixed(tickDecimals(step));
-  if (text.includes(".")) text = text.replace(/0+$/, "").replace(/\.$/, "");
-  return text;
-}
-
-function niceStep(span, maxTicks) {
-  const raw = Math.abs(span) / Math.min(12, Math.max(2, maxTicks));
-  if (!Number.isFinite(raw) || raw === 0) return 1;
-  const exp = Math.floor(Math.log10(raw));
-  const base = 10 ** exp;
-  const frac = raw / base;
-  const nice = [1, 2, 2.5, 5, 10].find((step) => step + 1e-9 >= frac) || 10;
-  return nice * base;
-}
-
-function niceAxis(dataMin, dataMax, maxTicks, includeZero) {
-  let lo = Math.min(dataMin, dataMax);
-  let hi = Math.max(dataMin, dataMax);
-  if (!Number.isFinite(lo) || !Number.isFinite(hi)) {
-    lo = 0;
-    hi = 1;
-  }
-  if (includeZero) {
-    lo = Math.min(lo, 0);
-    hi = Math.max(hi, 0);
-  }
-  if (hi - lo < 1e-9) {
-    lo -= 1;
-    hi += 1;
-  }
-  const step = niceStep(hi - lo, maxTicks);
-  const start = snapTick(Math.floor(lo / step) * step, step);
-  const end = snapTick(Math.ceil(hi / step) * step, step);
-  const ticks = [];
-  const labels = [];
-  let value = start;
-  for (let guard = 0; value <= end + step * 1e-6 && guard < 48; guard += 1) {
-    const snapped = snapTick(value, step);
-    if (!ticks.length || Math.abs(snapped - ticks[ticks.length - 1]) > step * 1e-6) {
-      ticks.push(snapped);
-      labels.push(formatTick(snapped, step));
-    }
-    value += step;
-  }
-  if (!ticks.length) {
-    ticks.push(0);
-    labels.push("0");
-  }
-  return { min: ticks[0], max: ticks[ticks.length - 1], ticks, labels };
+  return pbrVisibleFor(data, pbrWindow, pbrSpan);
 }
 
 function paintPbrChart() {
@@ -4552,14 +3875,6 @@ function zoomPbr(anchor, factor) {
   const at = current.min + (current.max - current.min) * anchor;
   const min = at - span * anchor;
   pbrWindow = clampPbrWindow(min, min + span, extent);
-  pbrSpan = "custom";
-  markPbrSpan();
-  paintPbrChart();
-}
-
-function panPbr(min, max) {
-  if (!pbrResult) return;
-  pbrWindow = clampPbrWindow(min, max, pbrExtent(pbrResult));
   pbrSpan = "custom";
   markPbrSpan();
   paintPbrChart();
@@ -5054,40 +4369,17 @@ function libraryTarget(id) {
   return ((boot.targets && boot.targets.library) || []).find((item) => item.id === id) || null;
 }
 
-function pathStyle(path) {
-  if (!path.placeholder) return { dash: "", stroke: "var(--text)" };
-  if (path.role === "silhouette") return { dash: 'stroke-dasharray="2 7"', stroke: "var(--text-secondary)" };
-  if (path.role === "hit_area") return { dash: 'stroke-dasharray="10 4"', stroke: "var(--warning)" };
-  return { dash: 'stroke-dasharray="4 3"', stroke: "var(--accent-text)" };
-}
-
 function targetLegend(spec) {
-  const roles = new Set((spec.paths || []).filter((path) => path.placeholder).map((path) => path.role));
-  const items = [];
-  if (roles.has("hit_area")) items.push(`<span><i class="swatch dash-hit"></i>${esc(t("legend-hit"))}</span>`);
-  if (roles.has("silhouette")) items.push(`<span><i class="swatch dash-sil"></i>${esc(t("legend-silhouette"))}</span>`);
-  if ([...roles].some((role) => role !== "hit_area" && role !== "silhouette")) items.push(`<span><i class="swatch dash-other"></i>${esc(t("legend-outline"))}</span>`);
-  if (!items.length) return "";
-  return `<p class="legend">${items.join("")}</p>`;
+  return targetLegendFor(spec, t);
 }
 
 function flagHtml(flags) {
-  return (flags || []).map((flag) => {
-    const kind = t("badge-" + (flag.kind || "placeholder"));
-    const detail = t(flag.detail || ("flag-" + flag.code));
-    const cls = flag.kind === "verified" || flag.kind === "ok" ? "ok" : "warn";
-    return `<p><span class="ho-badge ${cls}">${esc(kind)} · ${esc(flag.code || "")}</span> ${esc(detail)}</p>`;
-  }).join("");
+  return flagHtmlFor(flags, t);
 }
 
 function lengthLabelFromCm(cm) {
   const unit = units().small || "cm";
   return `${formatLocal(Number(cm) / 100, "length", unit)} ${unit}`;
-}
-
-function toCm(value, unit) {
-  const metres = toSi(Number(value), "length", unit || "cm");
-  return Number.isFinite(metres) ? metres * 100 : NaN;
 }
 
 function qtyToCm(id) {
@@ -5099,137 +4391,7 @@ function qtyToCm(id) {
 }
 
 function faceSvg(spec, opts) {
-  const options = opts || {};
-  const showSilhouette = options.showSilhouette !== false;
-  const rings = (spec.rings || []).filter((ring) => Number(ring.diameter_cm) > 0);
-  const paths = (spec.paths || []).filter((path) => showSilhouette || path.role !== "silhouette");
-  const pois = options.pois || [];
-  let half = 8;
-  rings.forEach((ring) => { half = Math.max(half, Number(ring.diameter_cm) / 2); });
-  paths.forEach((path) => (path.points || []).forEach((point) => {
-    half = Math.max(half, Math.abs(Number(point[0]) || 0), Math.abs(Number(point[1]) || 0));
-  }));
-  if (spec.width_cm) half = Math.max(half, Number(spec.width_cm) / 2, Number(spec.height_cm) / 2);
-  pois.forEach((poi) => {
-    half = Math.max(half, Math.abs(Number(poi.path_cm) || 0) + 4, Math.abs(Number(poi.windage_cm) || 0) + 4);
-    half = Math.max(half, Math.abs(Number(poi.wind_left_cm) || 0) + 4, Math.abs(Number(poi.wind_right_cm) || 0) + 4);
-  });
-  if (options.markCm) half = Math.max(half, Math.abs(options.markCm.x) + 2, Math.abs(options.markCm.y) + 2);
-  (options.measured || []).forEach((mark) => {
-    half = Math.max(half, Math.abs(Number(mark.x_cm) || 0) + 2, Math.abs(Number(mark.y_cm) || 0) + 2);
-  });
-  if (!Number.isFinite(half) || half > 800) half = 800;
-  const size = 1100;
-  const pad = 80;
-  const scale = (size - pad * 2) / (half * 2);
-  const cx = size / 2;
-  const cy = size / 2;
-  const px = (x, y) => [cx + x * scale, cy - y * scale];
-  const ink = "var(--text)";
-  const axis = "var(--text-secondary)";
-  let body = "";
-  if (spec.cell_cm && spec.width_cm && spec.height_cm) {
-    const cell = Number(spec.cell_cm);
-    const w = Number(spec.width_cm) / 2;
-    const h = Number(spec.height_cm) / 2;
-    for (let x = -w; x <= w + 1e-6; x += cell) {
-      const [x1, y1] = px(x, -h);
-      const [x2, y2] = px(x, h);
-      body += `<line stroke="var(--border)" stroke-width="1" x1="${x1.toFixed(1)}" y1="${y1.toFixed(1)}" x2="${x2.toFixed(1)}" y2="${y2.toFixed(1)}" />`;
-    }
-    for (let y = -h; y <= h + 1e-6; y += cell) {
-      const [x1, y1] = px(-w, y);
-      const [x2, y2] = px(w, y);
-      body += `<line stroke="var(--border)" stroke-width="1" x1="${x1.toFixed(1)}" y1="${y1.toFixed(1)}" x2="${x2.toFixed(1)}" y2="${y2.toFixed(1)}" />`;
-    }
-  }
-  paths.forEach((path) => {
-    const points = path.points || [];
-    if (!points.length) return;
-    const style = pathStyle(path);
-    const dashed = style.dash;
-    const stroke = style.stroke;
-    if (path.closed === false) {
-      let d = "";
-      for (let i = 0; i + 1 < points.length; i += 2) {
-        const a = px(Number(points[i][0]), Number(points[i][1]));
-        const b = px(Number(points[i + 1][0]), Number(points[i + 1][1]));
-        d += `M ${a[0].toFixed(1)} ${a[1].toFixed(1)} L ${b[0].toFixed(1)} ${b[1].toFixed(1)} `;
-      }
-      body += `<path d="${d}" fill="none" stroke="${stroke}" stroke-width="2" ${dashed} />`;
-      return;
-    }
-    const d = points.map((point, index) => {
-      const at = px(Number(point[0]), Number(point[1]));
-      return `${index === 0 ? "M" : "L"} ${at[0].toFixed(1)} ${at[1].toFixed(1)}`;
-    }).join(" ") + " Z";
-    body += `<path d="${d}" fill="none" stroke="${stroke}" stroke-width="2.5" ${dashed} />`;
-  });
-  rings.forEach((ring) => {
-    const radius = Number(ring.diameter_cm) / 2 * scale;
-    const alt = options.ringing === "alt" && ring.label_alt;
-    const label = alt || ring.label_primary || lengthLabelFromCm(ring.diameter_cm);
-    const stroke = ring.verified === false ? axis : ink;
-    const dash = ring.verified === false ? 'stroke-dasharray="6 4"' : "";
-    const [lx, ly] = ringLabelPoint(px, Number(ring.diameter_cm) / 2, options.ringing);
-    body += `<circle cx="${cx.toFixed(1)}" cy="${cy.toFixed(1)}" r="${radius.toFixed(1)}" fill="none" stroke="${stroke}" stroke-width="2" ${dash} />
-      <text fill="${ink}" x="${(lx + 8).toFixed(1)}" y="${(ly - 6).toFixed(1)}">${esc(label)}</text>`;
-  });
-  if (!rings.length && !paths.length) {
-    body += `<text fill="${ink}" x="${cx.toFixed(1)}" y="${cy.toFixed(1)}" text-anchor="middle">${esc(t("target-no-size"))}</text>`;
-  }
-  pois.forEach((poi, index) => {
-    const color = `var(--chart-${index % 6})`;
-    const [x, y] = px(Number(poi.windage_cm) || 0, Number(poi.path_cm) || 0);
-    const low = px(Number(poi.windage_cm) || 0, Number(poi.mv_low_cm));
-    const high = px(Number(poi.windage_cm) || 0, Number(poi.mv_high_cm));
-    const left = px(Number(poi.wind_left_cm) || 0, Number(poi.path_cm) || 0);
-    const right = px(Number(poi.wind_right_cm) || 0, Number(poi.path_cm) || 0);
-    body += `<line stroke="${color}" stroke-width="2" x1="${x.toFixed(1)}" x2="${x.toFixed(1)}" y1="${low[1].toFixed(1)}" y2="${high[1].toFixed(1)}" />
-      <line stroke="${color}" stroke-width="2" x1="${left[0].toFixed(1)}" x2="${right[0].toFixed(1)}" y1="${y.toFixed(1)}" y2="${y.toFixed(1)}" />
-      <circle cx="${x.toFixed(1)}" cy="${y.toFixed(1)}" r="7" fill="${color}" />`;
-    (poi.brackets || []).forEach((item) => {
-      const at = px(Number(item.windage_cm) || 0, Number(poi.path_cm) || 0);
-      body += `<circle cx="${at[0].toFixed(1)}" cy="${at[1].toFixed(1)}" r="10" fill="none" stroke="${color}" stroke-width="2" />
-        <text fill="${ink}" x="${(at[0] + 12).toFixed(1)}" y="${(at[1] - 8).toFixed(1)}">${esc(item.label || "")}</text>`;
-    });
-  });
-  if (options.markCm) {
-    const at = px(options.markCm.x, options.markCm.y);
-    body += `<circle cx="${at[0].toFixed(1)}" cy="${at[1].toFixed(1)}" r="8" fill="var(--accent)" />
-      <text fill="${ink}" x="${(at[0] + 12).toFixed(1)}" y="${(at[1] - 10).toFixed(1)}">${esc(t("lead"))}</text>`;
-  }
-  (options.measured || []).forEach((mark) => {
-    const at = px(Number(mark.x_cm) || 0, Number(mark.y_cm) || 0);
-    const count = Number(mark.count) > 1 ? String(mark.count) : "";
-    body += `<circle cx="${at[0].toFixed(1)}" cy="${at[1].toFixed(1)}" r="6" fill="none" stroke="var(--warning)" stroke-width="2" />
-      <text fill="${ink}" x="${(at[0] + 8).toFixed(1)}" y="${(at[1] - 8).toFixed(1)}">${esc(count)}</text>`;
-  });
-  const barCm = half > 30 ? 10 : 5;
-  const bar0 = px(-barCm / 2, 0);
-  const bar1 = px(barCm / 2, 0);
-  const step = half > 80 ? 20 : half > 40 ? 10 : 5;
-  const axisY = size - pad + 6;
-  let ticks = "";
-  for (let cm = Math.ceil(-half / step) * step; cm <= half; cm += step) {
-    const [x] = px(cm, 0);
-    ticks += `<line stroke="${axis}" x1="${x.toFixed(1)}" x2="${x.toFixed(1)}" y1="${(axisY - 8).toFixed(1)}" y2="${axisY.toFixed(1)}" />
-      <text fill="${ink}" x="${x.toFixed(1)}" y="${(axisY + 16).toFixed(1)}" text-anchor="middle">${esc(lengthLabelFromCm(cm))}</text>`;
-  }
-  return `<svg class="target-face" viewBox="0 0 ${size} ${size}" role="img" aria-label="${esc(options.label || spec.name || t("nav-targets"))}">
-    <rect width="${size}" height="${size}" fill="var(--background)" />
-    <line stroke="${axis}" x1="${pad}" x2="${size - pad}" y1="${cy}" y2="${cy}" />
-    <line stroke="${axis}" x1="${cx}" x2="${cx}" y1="${pad}" y2="${size - pad}" />
-    ${ticks}${body}
-    <line stroke="${ink}" stroke-width="3" x1="${bar0[0].toFixed(1)}" x2="${bar1[0].toFixed(1)}" y1="${(size - 36).toFixed(1)}" y2="${(size - 36).toFixed(1)}" />
-    <text fill="${ink}" x="${cx}" y="${(size - 16).toFixed(1)}" text-anchor="middle">${esc(lengthLabelFromCm(barCm))}</text>
-  </svg>`;
-}
-
-function ringLabelPoint(px, radiusCm, ringing) {
-  if (ringing === "alt") return px(radiusCm, 0);
-  const diagonal = radiusCm * Math.SQRT1_2;
-  return px(diagonal, diagonal);
+  return faceSvgFor(spec, opts, { t, smallUnit: units().small || "cm" });
 }
 
 function paintLeadFace() {
@@ -5558,133 +4720,7 @@ function reticleReadout(scene) {
 }
 
 function reticleSvg(scene) {
-  const size = Number(scene.viewport_px) || 1000;
-  const c = size / 2;
-  const px = (x, y) => [c + x * scene.px_per_mrad, c - y * scene.px_per_mrad];
-  const stepTrue = Math.abs(Number(scene.nominal_one_true_mrad) || 1) * (Number(reticleState.snap) || 1);
-  const stepPx = stepTrue * Number(scene.px_per_mrad);
-  let grid = "";
-  if (stepPx >= 12 && stepPx < size) {
-    for (let at = c + stepPx; at < size; at += stepPx) {
-      const mirror = 2 * c - at;
-      grid += gridLine(at, c, size, true);
-      if (mirror > 0 && Math.abs(mirror - at) > 0.5) grid += gridLine(mirror, c, size, true);
-    }
-    for (let at = c + stepPx; at < size; at += stepPx) {
-      const mirror = 2 * c - at;
-      grid += gridLine(at, c, size, false);
-      if (mirror > 0 && Math.abs(mirror - at) > 0.5) grid += gridLine(mirror, c, size, false);
-    }
-  }
-  let marks = "";
-  (scene.elements || []).forEach((mark) => { marks += markSvg(mark, px); });
-  let target = "";
-  if (scene.target) {
-    const aim = scene.aim_mrad || { x: 0, y: 0 };
-    const cm = Number(scene.cm_per_mrad) || 1;
-    const to = (x, y) => px(x / cm + aim.x, y / cm + aim.y);
-    target = targetMarks(scene.target, to, reticleState.ringing, reticleState.showSilhouette);
-  }
-  const centre = `<line stroke="var(--accent)" stroke-width="1.5" x1="${(c - 12).toFixed(1)}" x2="${(c + 12).toFixed(1)}" y1="${c}" y2="${c}" />
-    <line stroke="var(--accent)" stroke-width="1.5" y1="${(c - 12).toFixed(1)}" y2="${(c + 12).toFixed(1)}" x1="${c}" x2="${c}" />
-    <text fill="var(--text)" x="16" y="28">${esc(t(reticleState.showHold ? "reticle-hold-point" : "reticle-centre"))}</text>`;
-  const overlays = holdMarks(scene, px);
-  return `<svg class="reticle" viewBox="0 0 ${size} ${size}" role="img" aria-label="${esc(t("reticle-title"))}">
-    <rect width="${size}" height="${size}" fill="var(--background)" />
-    ${grid}${target}${marks}${centre}${overlays}
-  </svg>`;
-}
-
-function holdMarks(scene, px) {
-  if (!reticleState.showHold) return "";
-  const bits = [];
-  const wind = Number(scene.windage_mrad) || 0;
-  const lead = Number(scene.lead_mrad) || 0;
-  if (Math.abs(wind) > 0.02) bits.push(overlayDot(px(wind, 0), "var(--chart-1)", t("reticle-wind-dot")));
-  if (Math.abs(lead) > 0.02) bits.push(overlayDot(px(lead, 0), "var(--chart-2)", t("reticle-lead-point")));
-  return bits.join("");
-}
-
-function overlayDot(at, color, label) {
-  return `<circle cx="${at[0].toFixed(1)}" cy="${at[1].toFixed(1)}" r="6" fill="${color}" />
-    <text fill="var(--text)" font-size="12" text-anchor="middle" x="${at[0].toFixed(1)}" y="${(at[1] + 20).toFixed(1)}">${esc(label)}</text>`;
-}
-
-function gridLine(at, c, size, vertical) {
-  if (vertical) return `<line stroke="var(--border)" stroke-width="1" x1="${at.toFixed(1)}" x2="${at.toFixed(1)}" y1="0" y2="${size}" />`;
-  return `<line stroke="var(--border)" stroke-width="1" y1="${at.toFixed(1)}" y2="${at.toFixed(1)}" x1="0" x2="${size}" />`;
-}
-
-function markSvg(mark, px) {
-  const ink = "var(--text)";
-  if (mark.kind === "line") {
-    const a = px(mark.x1, mark.y1);
-    const b = px(mark.x2, mark.y2);
-    const width = Math.max(1, Math.min(8, Math.abs(mark.weight || 0.04) * (reticleScene.px_per_mrad || 20)));
-    return `<line stroke="${ink}" stroke-width="${width.toFixed(2)}" stroke-linecap="round" x1="${a[0].toFixed(1)}" y1="${a[1].toFixed(1)}" x2="${b[0].toFixed(1)}" y2="${b[1].toFixed(1)}" />`;
-  }
-  if (mark.kind === "hash") {
-    const angle = Number(mark.angle || 0) * Math.PI / 180;
-    const len = Number(mark.length || 0.2) / 2;
-    const a = px(mark.x - Math.cos(angle) * len, mark.y - Math.sin(angle) * len);
-    const b = px(mark.x + Math.cos(angle) * len, mark.y + Math.sin(angle) * len);
-    return `<line stroke="${ink}" stroke-width="1.5" x1="${a[0].toFixed(1)}" y1="${a[1].toFixed(1)}" x2="${b[0].toFixed(1)}" y2="${b[1].toFixed(1)}" />`;
-  }
-  if (mark.kind === "dot" || mark.kind === "circle") {
-    const at = px(mark.x, mark.y);
-    const radius = Math.max(1, Number(mark.diameter || 0.2) / 2 * (reticleScene.px_per_mrad || 20));
-    const fill = mark.kind === "dot" ? `fill="${ink}"` : `fill="none"`;
-    return `<circle cx="${at[0].toFixed(1)}" cy="${at[1].toFixed(1)}" r="${radius.toFixed(1)}" ${fill} stroke="${ink}" stroke-width="1.5" />`;
-  }
-  if (mark.kind === "polyline") {
-    const d = (mark.points || []).map((point, index) => {
-      const at = px(point[0], point[1]);
-      return `${index === 0 ? "M" : "L"} ${at[0].toFixed(1)} ${at[1].toFixed(1)}`;
-    }).join(" ");
-    return `<path d="${d}${mark.closed ? " Z" : ""}" fill="none" stroke="${ink}" stroke-width="1.5" />`;
-  }
-  if (mark.kind === "text") {
-    const at = px(mark.x, mark.y);
-    return `<text fill="${ink}" x="${at[0].toFixed(1)}" y="${at[1].toFixed(1)}">${esc(mark.text || "")}</text>`;
-  }
-  return "";
-}
-
-function targetMarks(spec, to, ringing, showSilhouette) {
-  let body = "";
-  (spec.paths || []).forEach((path) => {
-    if (!showSilhouette && path.role === "silhouette") return;
-    const points = path.points || [];
-    if (!points.length) return;
-    const stroke = path.placeholder ? "var(--warning)" : "var(--text)";
-    const dash = path.placeholder ? 'stroke-dasharray="8 5"' : "";
-    if (path.closed === false) {
-      let d = "";
-      for (let i = 0; i + 1 < points.length; i += 2) {
-        const a = to(Number(points[i][0]), Number(points[i][1]));
-        const b = to(Number(points[i + 1][0]), Number(points[i + 1][1]));
-        d += `M ${a[0].toFixed(1)} ${a[1].toFixed(1)} L ${b[0].toFixed(1)} ${b[1].toFixed(1)} `;
-      }
-      body += `<path d="${d}" fill="none" stroke="${stroke}" stroke-width="1.5" ${dash} />`;
-      return;
-    }
-    const d = points.map((point, index) => {
-      const at = to(Number(point[0]), Number(point[1]));
-      return `${index === 0 ? "M" : "L"} ${at[0].toFixed(1)} ${at[1].toFixed(1)}`;
-    }).join(" ") + " Z";
-    body += `<path d="${d}" fill="none" stroke="${stroke}" stroke-width="1.75" ${dash} />`;
-  });
-  (spec.rings || []).forEach((ring, index) => {
-    const radius = Number(ring.diameter_cm) / 2;
-    const turn = ringing === "alt" ? 0 : (-Math.PI / 3) - index * 0.55;
-    const edge = to(Math.cos(turn) * radius, Math.sin(turn) * radius);
-    const centre = to(0, 0);
-    const r = Math.hypot(edge[0] - centre[0], edge[1] - centre[1]);
-    const label = (ringing === "alt" && ring.label_alt) || ring.label_primary || "";
-    body += `<circle cx="${centre[0].toFixed(1)}" cy="${centre[1].toFixed(1)}" r="${r.toFixed(1)}" fill="none" stroke="var(--text)" stroke-width="1.5" />`;
-    if (label) body += `<text fill="var(--text)" font-size="12" x="${(edge[0] + 6).toFixed(1)}" y="${(edge[1] + 4).toFixed(1)}">${esc(label)}</text>`;
-  });
-  return body;
+  return reticleSvgFor(scene, reticleState, t);
 }
 
 function reticleClick(event) {
@@ -5729,15 +4765,6 @@ function reticleClick(event) {
     reticleState.draft.elements.push({ kind: "text", x, y, text });
   }
   drawReticle();
-}
-
-function svgPoint(svg, event) {
-  const matrix = svg.getScreenCTM();
-  const point = svg.createSVGPoint();
-  point.x = event.clientX;
-  point.y = event.clientY;
-  if (!matrix) return point;
-  return point.matrixTransform(matrix.inverse());
 }
 
 function targetListButtons() {
@@ -5815,7 +4842,6 @@ let targetSilhouette = true;
 let targetDraft = null;
 
 function targetPickId() { return targetPick; }
-function targetFacingValue() { return targetFacing; }
 
 function currentTarget() {
   if (targetDraft && targetDraft.id === targetPick) return targetDraft;
@@ -6336,7 +5362,7 @@ async function saveDocument() {
       bullet_id: (document.getElementById("doc-bullet") || {}).value || "",
     };
     const file = document.getElementById("doc-file") && document.getElementById("doc-file").files[0];
-    if (file) body.file = { filename: file.name, base64: await fileBase64(file) };
+    if (file) body.file = { filename: file.name, base64: await readFileBase64(file) };
     const saved = await call("save_document", { body });
     docId = saved.id;
     docNotice = t("saved");
@@ -6345,19 +5371,6 @@ async function saveDocument() {
   } catch (error) {
     if (msg) msg.textContent = String(error);
   }
-}
-
-function fileBase64(file) {
-  return new Promise((resolve, reject) => {
-    const reader = new FileReader();
-    reader.onload = () => {
-      const text = String(reader.result || "");
-      const comma = text.indexOf(",");
-      resolve(comma >= 0 ? text.slice(comma + 1) : text);
-    };
-    reader.onerror = () => reject(reader.error);
-    reader.readAsDataURL(file);
-  });
 }
 
 async function openDocument(id) {
@@ -6560,104 +5573,13 @@ function aboutHtml() {
   return frame({ body: "no-rail", main });
 }
 
-function freshGroup() {
-  return {
-    id: "",
-    label: "Group",
-    shotAt: "",
-    distanceText: "100",
-    distanceUnit: "",
-    profileId: "",
-    loadId: "",
-    chronoId: "",
-    targetId: "",
-    ringing: "primary",
-    notes: "",
-    expectedShots: "5",
-    measure: "centres",
-    diameterText: "7.82",
-    diameterUnit: "mm",
-    knownText: "200",
-    knownUnit: "mm",
-    keepLocation: false,
-    latitude: null,
-    longitude: null,
-    photo: null,
-    image: null,
-    mode: "four",
-    corners: [],
-    widthText: "200",
-    heightText: "280",
-    useCentre: true,
-    poa: null,
-    holes: [],
-    activeHole: 0,
-    tool: "corners",
-    tab: "calibrate",
-    zoom: 1,
-    panX: 0,
-    panY: 0,
-    threshold: 90,
-    analysis: null,
-    notice: "",
-    error: "",
-    drag: null,
-    view: null,
-  };
-}
-
 function groupState() {
   if (!groupView) groupView = freshGroup();
   return groupView;
 }
 
 function groupFromRecord(record) {
-  const state = freshGroup();
-  const calibration = record.calibration || {};
-  state.id = record.id || "";
-  state.label = record.label || "Group";
-  state.shotAt = record.shot_at || "";
-  state.distanceText = Number.isFinite(Number(record.distance_m)) ? formatLocal(Number(record.distance_m), "length", units().length) : "100";
-  state.distanceUnit = units().length;
-  state.profileId = record.profile_id || "";
-  state.loadId = record.load_id || "";
-  state.chronoId = record.chrono_id || "";
-  state.targetId = record.target_id || "";
-  state.ringing = record.ringing === "alt" ? "alt" : "primary";
-  state.notes = record.notes || "";
-  state.expectedShots = String(record.expected_shots || 1);
-  state.measure = record.measure === "edges" ? "edges" : "centres";
-  if (Number.isFinite(Number(record.bullet_diameter_mm))) {
-    state.diameterText = formatLocal(Number(record.bullet_diameter_mm) / 1000, "length", units().small);
-    state.diameterUnit = units().small;
-  }
-  state.keepLocation = !!record.keep_location;
-  state.latitude = record.latitude == null ? null : record.latitude;
-  state.longitude = record.longitude == null ? null : record.longitude;
-  state.photo = record.photo || null;
-  state.mode = calibration.mode === "two" || calibration.mode === "two-point" ? "two" : "four";
-  state.corners = (calibration.image_points || []).map((point) => ({ x: Number(point.x), y: Number(point.y) }));
-  state.widthText = calibration.width_mm ? String(calibration.width_mm) : "200";
-  state.heightText = calibration.height_mm ? String(calibration.height_mm) : "280";
-  if (Number.isFinite(Number(calibration.known_mm))) {
-    state.knownText = formatLocal(Number(calibration.known_mm) / 1000, "length", units().small);
-    state.knownUnit = units().small;
-  }
-  state.useCentre = !!record.use_rectangle_centre;
-  state.poa = pointObject(record.poa_image);
-  state.holes = (record.holes || []).map((hole) => ({
-    image: pointObject(hole.image) || { x: 0, y: 0 },
-    count: Math.min(12, Math.max(1, Number(hole.count) || 1)),
-  }));
-  state.analysis = record.analysis || null;
-  return state;
-}
-
-function pointObject(value) {
-  if (!value) return null;
-  if (Array.isArray(value) && value.length >= 2) return { x: Number(value[0]), y: Number(value[1]) };
-  if (Number.isFinite(Number(value.x)) && Number.isFinite(Number(value.y))) return { x: Number(value.x), y: Number(value.y) };
-  return null;
+  return groupFromRecordFor(record, units());
 }
 
 function openGroup(id) {
@@ -7044,56 +5966,11 @@ function groupTargetOptions(selected) {
 }
 
 function groupResultsInner() {
-  const analysis = groupState().analysis;
-  const stats = analysis && analysis.stats;
-  if (!stats) return `<p class="ho-hint">${esc(groupBlocked())}</p>`;
-  const small = units().small;
-  const linear = (mm) => `${formatLocal(Number(mm) / 1000, "length", small)} ${small}`;
-  const angle = (mrad, moa) => (Number.isFinite(Number(mrad)) ? `${Number(mrad).toFixed(2)} mrad · ${Number(moa).toFixed(2)} MOA` : t("missing-not-set"));
-  const score = scoreText(analysis.score);
-  const warnings = (analysis.warnings || []).map((code) => t("group-warn-" + code)).filter((item) => item).join(" · ");
-  const notes = analysis.score && analysis.score.notes ? analysis.score.notes.map((code) => t("group-" + code)).join(" · ") : "";
-  const kv = (label, value) => `<dt>${esc(label)}</dt><dd>${esc(value)}</dd><span class="ho-unit"></span>`;
-  return `<h3>${esc(t("group-offset"))}</h3>
-    <p class="big">${esc(stats.horizontal || t("missing-not-set"))} <small>${esc(linear(stats.reported_offset_x_mm))} · ${esc(angle(stats.offset_x_mrad, stats.offset_x_moa))}</small></p>
-    <p class="big">${esc(stats.vertical || t("missing-not-set"))} <small>${esc(linear(stats.reported_offset_y_mm))} · ${esc(angle(stats.offset_y_mrad, stats.offset_y_moa))}</small></p>
-    <dl class="ho-kv">
-      ${kv(t("group-shots"), String(analysis.shot_count || stats.n))}
-      ${kv(t("group-es"), `${linear(stats.reported_extreme_spread_mm)} · ${angle(stats.es_mrad, stats.es_moa)}`)}
-      ${kv(t("group-mr"), linear(stats.reported_mean_radius_mm))}
-      ${kv(t("group-score"), score)}
-      ${stats.cep_mm == null ? "" : kv(t("group-cep"), linear(stats.cep_mm))}
-      ${kv(t("group-sd"), linear(stats.radial_sd_mm))}
-    </dl>
-    ${warnings ? `<p class="ho-hint">${esc(warnings)}</p>` : ""}
-    ${notes ? `<p class="ho-hint">${esc(notes)}</p>` : ""}`;
-}
-
-function scoreText(score) {
-  if (!score || score.available === false) {
-    if (score && score.reason) return t("group-" + score.reason);
-    return t("group-score-none");
-  }
-  if (score.total == null) return t("group-rings-without-points");
-  const shots = (score.shots || []).map((shot) => shot.miss ? t("group-score-none") : (shot.label || "")).join(" ");
-  const possible = score.possible == null ? "" : ` / ${score.possible}`;
-  return `${score.total}${possible}${shots ? " · " + shots : ""}`;
-}
-
-function groupBlocked() {
-  const analysis = groupState().analysis;
-  if (!analysis) return t("group-corners-hint");
-  if (analysis.reason) return t("group-reason-" + analysis.reason);
-  if (!analysis.can_save) {
-    const distance = groupState().distanceText;
-    if (!distance) return t("group-reason-distance");
-    return t("group-reason-count");
-  }
-  return t("group-ready");
+  return groupResultsHtml(groupState(), units().small, t);
 }
 
 function groupShotCount() {
-  return groupState().holes.reduce((sum, hole) => sum + (Number(hole.count) || 1), 0);
+  return groupShotCountFor(groupState());
 }
 
 function rememberGroupFields() {
@@ -7147,11 +6024,6 @@ function rememberGroupFields() {
     const key = { "group-profile": "profileId", "group-load": "loadId", "group-chrono": "chronoId", "group-target": "targetId", "group-ringing": "ringing" }[id];
     state[key] = node.value;
   });
-}
-
-function mmNumber(text) {
-  const value = Number(String(text == null ? "" : text).replace(",", "."));
-  return Number.isFinite(value) ? value : 0;
 }
 
 function groupCalibration() {
@@ -7437,7 +6309,7 @@ function moveMarker(marker, image) {
 async function importGroupFile(file) {
   rememberGroupFields();
   try {
-    const bytesBase64 = await fileToBase64(file);
+    const bytesBase64 = await readFileBase64(file);
     const photo = await call("import_group_photo", {
       bytesBase64,
       keepLocation: groupState().keepLocation,
@@ -7460,18 +6332,6 @@ async function importGroupFile(file) {
     const node = document.getElementById("group-error");
     if (node) node.textContent = groupState().error;
   }
-}
-
-function fileToBase64(file) {
-  return file.arrayBuffer().then((buffer) => {
-    const bytes = new Uint8Array(buffer);
-    let binary = "";
-    const step = 0x8000;
-    for (let index = 0; index < bytes.length; index += step) {
-      binary += String.fromCharCode(...bytes.subarray(index, index + step));
-    }
-    return btoa(binary);
-  });
 }
 
 async function ensureGroupImage(hash) {
@@ -7549,58 +6409,12 @@ function showGroupOnImpact() {
   render();
 }
 
-function cssColor(name) {
-  return getComputedStyle(document.documentElement).getPropertyValue(name).trim() || "currentColor";
-}
-
 function paintGroup() {
-  const canvas = document.getElementById("group-canvas");
-  const state = groupState();
-  if (!canvas) return;
-  const rect = canvas.getBoundingClientRect();
-  if (rect.width < 2 || rect.height < 2) return;
-  const dpr = window.devicePixelRatio || 1;
-  const pixelWidth = Math.max(1, Math.floor(rect.width * dpr));
-  const pixelHeight = Math.max(1, Math.floor(rect.height * dpr));
-  if (canvas.width !== pixelWidth || canvas.height !== pixelHeight) {
-    canvas.width = pixelWidth;
-    canvas.height = pixelHeight;
-  }
-  const ctx = canvas.getContext("2d");
-  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
-  ctx.fillStyle = cssColor("--surface");
-  ctx.fillRect(0, 0, rect.width, rect.height);
-  const img = state.image;
-  if (!img || !img.complete || !img.naturalWidth) {
-    ctx.fillStyle = cssColor("--text-secondary");
-    ctx.font = "14px sans-serif";
-    ctx.fillText(t("group-canvas-wait"), 12, 24);
-    return;
-  }
-  const fit = Math.min(rect.width / img.naturalWidth, rect.height / img.naturalHeight);
-  const scale = fit * (state.zoom || 1);
-  const ox = (rect.width - img.naturalWidth * scale) / 2 + (state.panX || 0);
-  const oy = (rect.height - img.naturalHeight * scale) / 2 + (state.panY || 0);
-  state.view = { scale, ox, oy };
-  ctx.drawImage(img, ox, oy, img.naturalWidth * scale, img.naturalHeight * scale);
-  const accent = cssColor("--accent");
-  const text = cssColor("--text");
-  const focus = cssColor("--focus");
-  const warning = cssColor("--warning");
-  state.corners.forEach((point, index) => markRing(ctx, imageToScreen(point, state.view), 8, accent, text, String(index + 1)));
-  const aim = groupAimImage();
-  if (aim) markCross(ctx, imageToScreen(aim, state.view), 9, focus);
-  state.holes.forEach((hole) => markRing(ctx, imageToScreen(hole.image, state.view), 6, warning, text, hole.count > 1 ? String(hole.count) : ""));
+  paintGroupCanvas(document.getElementById("group-canvas"), groupState(), t);
 }
 
 function groupAimImage() {
-  const state = groupState();
-  if (state.mode === "four" && state.useCentre) return pointObject(state.analysis && state.analysis.poa_image);
-  return state.poa;
-}
-
-function imageToScreen(point, view) {
-  return { x: view.ox + point.x * view.scale, y: view.oy + point.y * view.scale };
+  return groupAimImageFor(groupState());
 }
 
 function eventToImage(event) {
@@ -7614,49 +6428,7 @@ function eventToImage(event) {
 }
 
 function nearestMarker(image) {
-  const state = groupState();
-  const view = state.view;
-  if (!view) return null;
-  let best = null;
-  let bestPx = 16;
-  const click = imageToScreen(image, view);
-  const consider = (kind, index, point) => {
-    if (!point) return;
-    const at = imageToScreen(point, view);
-    const dist = Math.hypot(at.x - click.x, at.y - click.y);
-    if (dist < bestPx) {
-      bestPx = dist;
-      best = { kind, index };
-    }
-  };
-  state.corners.forEach((point, index) => consider("corner", index, point));
-  state.holes.forEach((hole, index) => consider("hole", index, hole.image));
-  if (!(state.mode === "four" && state.useCentre)) consider("aim", 0, state.poa);
-  return best;
-}
-
-function markRing(ctx, at, radius, stroke, text, label) {
-  ctx.beginPath();
-  ctx.arc(at.x, at.y, radius, 0, Math.PI * 2);
-  ctx.strokeStyle = stroke;
-  ctx.lineWidth = 2;
-  ctx.stroke();
-  if (label) {
-    ctx.fillStyle = text;
-    ctx.font = "12px sans-serif";
-    ctx.fillText(label, at.x + radius + 2, at.y - 2);
-  }
-}
-
-function markCross(ctx, at, size, stroke) {
-  ctx.strokeStyle = stroke;
-  ctx.lineWidth = 2;
-  ctx.beginPath();
-  ctx.moveTo(at.x - size, at.y);
-  ctx.lineTo(at.x + size, at.y);
-  ctx.moveTo(at.x, at.y - size);
-  ctx.lineTo(at.x, at.y + size);
-  ctx.stroke();
+  return nearestMarkerFor(groupState(), image);
 }
 
 listenTheme();

@@ -13,12 +13,20 @@ import { fileURLToPath } from "node:url";
 const here = path.dirname(fileURLToPath(import.meta.url));
 const root = path.join(here, "../..");
 const app = fs.readFileSync(path.join(here, "app.js"), "utf8");
-const css = fs.readFileSync(path.join(here, "holdover-b.css"), "utf8");
-const appCss = fs.readFileSync(path.join(here, "app.css"), "utf8");
+const formatSrc = fs.readFileSync(path.join(here, "js/format.js"), "utf8");
+const lanSrc = fs.readFileSync(path.join(here, "js/lan.js"), "utf8");
+const css = fs.readFileSync(path.join(here, "app.css"), "utf8");
 const ftl = fs.readFileSync(path.join(root, "locales/en.ftl"), "utf8");
 const manifest = fs.readFileSync(path.join(root, "app/src-tauri/gen/android/app/src/main/AndroidManifest.xml"), "utf8");
 const paths = fs.readFileSync(path.join(root, "app/src-tauri/gen/android/app/src/main/res/xml/file_paths.xml"), "utf8");
 const FIXTURE = "holdover://pair?v=fixture";
+
+function stripModule(source) {
+  return source
+    .replace(/^import\s+[\s\S]*?from\s+["'][^"']+["'];?\s*$/gm, "")
+    .replace(/^export\s+\{[^}]*\};?\s*$/gm, "")
+    .replace(/^export\s+(?=(?:async\s+)?function\b|const\b|let\b)/gm, "");
+}
 
 function sliceBetween(source, startMark, endMark) {
   const start = source.indexOf(startMark);
@@ -40,11 +48,22 @@ function stringsFromFtl(text) {
 }
 
 const strings = stringsFromFtl(ftl);
+const lanModule = stripModule(lanSrc)
+  .replace(/function lanChoiceReady\(/, "function lanChoiceReadyFor(")
+  .replace(/function lanExpiryLine\(/, "function lanExpiryLineFor(")
+  .replace(/function lanMain\(/, "function lanMainView(")
+  .replace(/function lanMessageFor\(/, "function lanMessageForDeps(")
+  .replace(/function lanPairCard\(/, "function lanPairCardFor(")
+  .replace(/function lanPreviewActions\(/, "function lanPreviewActionsView(")
+  .replace(/function lanRail\(/, "function lanRailView(")
+  .replace(/function lanStatusBlock\(/, "function lanStatusBlockFor(")
+  .replace(/function lanStatusText\(/, "function lanStatusTextFor(");
+
 const logic = [
-  sliceBetween(app, "function t(", "function touchUi("),
-  sliceBetween(app, "function tf(", "function shownUnit("),
-  sliceBetween(app, "function esc(", "async function call("),
-  sliceBetween(app, "function pairingSvg(", "\nfunction preferencesBody("),
+  stripModule(formatSrc),
+  lanModule,
+  sliceBetween(app, "function t(", "function units("),
+  sliceBetween(app, "function lanState(", "\nfunction preferencesBody("),
 ].join("\n");
 
 function chromeBin() {
@@ -59,7 +78,6 @@ function chromeBin() {
 
 function page() {
   return `<!DOCTYPE html><html><head><meta charset="utf-8"><style>
-    ${appCss}
     ${css}
     html, body, .ho { height: auto; margin: 0; }
   </style></head><body class="platform-android"><div class="ho"><div class="ho-shell"><div class="ho-body with-list"><aside class="ho-rail" id="inputs"></aside><main class="ho-main" id="main"></main></div></div></div>
@@ -78,7 +96,6 @@ function page() {
     let lanHold = null;
     let lanCode = "";
     let lanHost = "";
-    let lanPort = "";
     let lanName = "Oneplus13";
     let lanInclude = false;
     let lanChoices = {};
@@ -292,8 +309,8 @@ function render(html) {
 }
 
 test("the phone manifest can see a photograph picker and the camera", () => {
-  assert.match(app, /id="lan-photo-open"/);
-  assert.match(app, /id="lan-photo-camera"/);
+  assert.match(lanSrc, /id="lan-photo-open"/);
+  assert.match(lanSrc, /id="lan-photo-camera"/);
   assert.match(app, /lanLiveCode\(node \? node\.value : lanCode\)/);
   assert.doesNotMatch(app, /click\("lan-join", \(\) => lanAct\(\{ action: "pair-join", code: lanCode \}\)\)/);
   assert.match(css, /\.ho-file-hidden \{[^}]*clip:/);
