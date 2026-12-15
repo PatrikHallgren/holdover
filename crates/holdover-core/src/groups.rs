@@ -351,6 +351,12 @@ pub fn group_stats(
     {
         return Err(Error::Invalid("a hole position is not a number"));
     }
+    if !poa.x.is_finite() || !poa.y.is_finite() {
+        return Err(Error::Invalid("point of aim must be finite"));
+    }
+    if !distance_m.is_finite() || distance_m < 0.0 {
+        return Err(Error::Invalid("distance must be finite and non-negative"));
+    }
     let deduct = match mode {
         MeasureMode::Centres => 0.0,
         MeasureMode::OutsideEdges { bullet_diameter_mm } => {
@@ -397,7 +403,7 @@ pub fn group_stats(
     let extreme_spread = (extreme - deduct).max(0.0);
     let horizontal_spread = ((max_x - min_x) - deduct).max(0.0);
     let vertical_spread = ((max_y - min_y) - deduct).max(0.0);
-    let step = if precision_mm > 0.0 {
+    let step = if precision_mm.is_finite() && precision_mm > 0.0 {
         precision_mm
     } else {
         HOMOGRAPHY_PRECISION_MM
@@ -1964,5 +1970,56 @@ mod tests {
         assert_eq!(report["score"]["available"], json!(true));
         assert_eq!(report["score"]["total"], json!(10));
         assert_eq!(report["score"]["possible"], json!(10));
+    }
+
+    #[test]
+    fn group_stats_rejects_invalid_poa_distance_and_holes() {
+        let valid_holes = [PlaneMm { x: 0.0, y: 0.0 }, PlaneMm { x: 10.0, y: 0.0 }];
+        let valid_poa = PlaneMm { x: 0.0, y: 0.0 };
+
+        assert!(group_stats(
+            &valid_holes,
+            PlaneMm {
+                x: f64::NAN,
+                y: 0.0
+            },
+            100.0,
+            MeasureMode::Centres,
+            0.1
+        )
+        .is_err());
+        assert!(group_stats(
+            &valid_holes,
+            PlaneMm {
+                x: 0.0,
+                y: f64::INFINITY,
+            },
+            100.0,
+            MeasureMode::Centres,
+            0.1
+        )
+        .is_err());
+        assert!(group_stats(&valid_holes, valid_poa, -10.0, MeasureMode::Centres, 0.1).is_err());
+        assert!(group_stats(&valid_holes, valid_poa, f64::NAN, MeasureMode::Centres, 0.1).is_err());
+        assert!(group_stats(
+            &valid_holes,
+            valid_poa,
+            f64::INFINITY,
+            MeasureMode::Centres,
+            0.1
+        )
+        .is_err());
+        assert!(group_stats(
+            &[PlaneMm {
+                x: f64::NAN,
+                y: 0.0
+            }],
+            valid_poa,
+            100.0,
+            MeasureMode::Centres,
+            0.1
+        )
+        .is_err());
+        assert!(group_stats(&valid_holes, valid_poa, 0.0, MeasureMode::Centres, 0.1).is_ok());
     }
 }

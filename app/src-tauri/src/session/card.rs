@@ -143,9 +143,9 @@ pub fn card_pdf_bytes(store: &Store, body: &Value) -> Result<Vec<u8>, String> {
         .and_then(|value| value.as_str())
         .unwrap_or("a4")
         .to_string();
-    store.remember_paper(&page_id)?;
     let card = range_card(store, &owned)?;
     let page = card_page(&page_id).ok_or_else(|| format!("unknown card size {page_id}"))?;
+    store.remember_paper(&page_id)?;
     Ok(render_card_pdf(page, &sheet_from_card(&card)))
 }
 

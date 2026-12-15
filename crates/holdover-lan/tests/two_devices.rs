@@ -1053,6 +1053,91 @@ fn hex_encode(bytes: &[u8]) -> String {
     out
 }
 
+#[test]
+fn pair_join_exits_promptly_when_cancelled_while_awaiting() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let desk = new_identity("desk", "Bench").unwrap();
+    let phone = new_identity("phone", "Pocket").unwrap();
+    let now = unix_now();
+    let (mut wait, offer) = PairWait::start(desk, vec!["127.0.0.1".into()], now).unwrap();
+
+    let stop = Arc::new(AtomicBool::new(false));
+    let awaiting = Arc::new(AtomicBool::new(false));
+    let stop_c = stop.clone();
+    let awaiting_c = awaiting.clone();
+    let offer_c = offer.clone();
+    let client = thread::spawn(move || {
+        holdover_lan::join_pair_with_stop(
+            &phone,
+            &offer_c,
+            now,
+            Duration::from_secs(5),
+            &stop_c,
+            |phase| {
+                if phase == "awaiting" {
+                    awaiting_c.store(true, Ordering::SeqCst);
+                }
+            },
+        )
+    });
+
+    // Server accepts the pairing connection and intentionally holds it open.
+    let _pending = wait.next(now, Duration::from_secs(5)).unwrap();
+    let wait_start = Instant::now();
+    while !awaiting.load(Ordering::SeqCst) && wait_start.elapsed() < Duration::from_secs(2) {
+        thread::sleep(Duration::from_millis(10));
+    }
+    assert!(
+        awaiting.load(Ordering::SeqCst),
+        "client never reached awaiting"
+    );
+
+    let cancel_at = Instant::now();
+    stop.store(true, Ordering::SeqCst);
+    let err = join_within(client, Duration::from_secs(2)).unwrap_err();
+    let elapsed = cancel_at.elapsed();
+    assert_eq!(err.code, "disconnected");
+    assert!(
+        elapsed < Duration::from_millis(800),
+        "cancelled pair_join took too long to exit: {elapsed:?}"
+    );
+}
+
+#[test]
+fn pair_join_with_stop_completes_after_multiple_poll_slices() {
+    use std::sync::atomic::AtomicBool;
+
+    let desk = new_identity("desk", "Bench").unwrap();
+    let phone = new_identity("phone", "Pocket").unwrap();
+    let now = unix_now();
+    let (mut wait, offer) = PairWait::start(desk, vec!["127.0.0.1".into()], now).unwrap();
+
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_c = stop.clone();
+    let offer_c = offer.clone();
+    let client = thread::spawn(move || {
+        holdover_lan::join_pair_with_stop(
+            &phone,
+            &offer_c,
+            now,
+            Duration::from_secs(5),
+            &stop_c,
+            |_| {},
+        )
+    });
+
+    let pending = wait.next(now, Duration::from_secs(5)).unwrap();
+    // Sleep longer than two 250 ms poll intervals to verify TLS read state stays intact.
+    thread::sleep(Duration::from_millis(600));
+    let server_peer = pending
+        .accept_with(wait.device_name(), wait.device_id())
+        .unwrap();
+    let client_peer = join_within(client, Duration::from_secs(3)).unwrap();
+    assert_eq!(server_peer.device_id, "phone");
+    assert_eq!(client_peer.device_id, "desk");
+}
+
 #[allow(dead_code)]
 fn _keep(session: ClientSync) {
     let _ = session.peer();

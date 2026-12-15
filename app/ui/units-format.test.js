@@ -28,12 +28,19 @@ test("esc escapes all HTML special characters", () => {
   assert.equal(esc(undefined), "");
 });
 
-test("csvCell quotes RFC 4180 special characters", () => {
+test("csvCell quotes RFC 4180 special characters and neutralizes spreadsheet formulas", () => {
   assert.equal(csvCell("plain"), "plain");
   assert.equal(csvCell("308, 175 gr"), '"308, 175 gr"');
   assert.equal(csvCell('a "quoted" load'), '"a ""quoted"" load"');
   assert.equal(csvCell("line1\nline2"), '"line1\nline2"');
   assert.equal(csvCell(null), "");
+  assert.equal(csvCell("-12.5"), "-12.5");
+  assert.equal(csvCell("+3.2"), "+3.2");
+  assert.equal(csvCell(-12.5), "-12.5");
+  assert.equal(csvCell("=SUM(A1:A2)"), "'=SUM(A1:A2)");
+  assert.equal(csvCell("+cmd|' /C calc'!A0"), "'+cmd|' /C calc'!A0");
+  assert.equal(csvCell("-1+1"), "'-1+1");
+  assert.equal(csvCell("@SUM(1,2)"), `"'@SUM(1,2)"`);
 });
 
 test("parsePercent and parseCount handle decimals, commas, and invalid inputs", () => {

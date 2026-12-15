@@ -711,10 +711,18 @@ pub fn vertical_mv_spread_m(shot: &Shot, range_m: f64, sd_mps: f64) -> Result<(f
     if !(sd_mps.is_finite() && sd_mps >= 0.0) {
         return Err(Error::Invalid("a velocity SD cannot be negative"));
     }
+    if !shot.mv_mps.is_finite()
+        || shot.mv_mps - sd_mps <= 0.0
+        || !(shot.mv_mps + sd_mps).is_finite()
+    {
+        return Err(Error::Invalid(
+            "velocity SD must be less than muzzle velocity",
+        ));
+    }
     let zero = solve::solve_zero(shot)?;
     let mut slowed = shot.clone();
     slowed.bore_angle_rad = Some(zero.bore_angle_rad);
-    slowed.mv_mps = (shot.mv_mps - sd_mps).max(1.0);
+    slowed.mv_mps = shot.mv_mps - sd_mps;
     let mut faster = slowed.clone();
     faster.mv_mps = shot.mv_mps + sd_mps;
     let low = solve::solve(&slowed, range_m)?.points[0].path_m;
@@ -951,4 +959,45 @@ fn crossing(samples: &[(f64, f64)], start: usize, level: f64, descending: bool) 
         }
     }
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::atmosphere::Atmosphere;
+    use crate::drag::{BcBand, BcReference, DragModel, DragSpec};
+    use crate::solve::{Bullet, Effects};
+
+    fn sample_shot(mv_mps: f64) -> Shot {
+        let bullet = Bullet {
+            weight_kg: 0.011,
+            diameter_m: 0.00782,
+            length_m: Some(0.032),
+            drag: DragSpec::Standard {
+                model: DragModel::G7,
+                bands: vec![BcBand {
+                    bc_lb_per_in2: 0.25,
+                    min_mps: 0.0,
+                    reference: BcReference::Icao,
+                }],
+            },
+        };
+        let mut shot = Shot::basic(mv_mps, bullet, Atmosphere::icao());
+        shot.sight_height_m = 0.045;
+        shot.zero_range_m = Some(100.0);
+        shot.zero_atmosphere = Some(Atmosphere::icao());
+        shot.effects = Effects {
+            spin_drift: false,
+            ..Effects::default()
+        };
+        shot
+    }
+
+    #[test]
+    fn vertical_mv_spread_rejects_sd_greater_or_equal_to_mv() {
+        let shot = sample_shot(800.0);
+        assert!(vertical_mv_spread_m(&shot, 300.0, 800.0).is_err());
+        assert!(vertical_mv_spread_m(&shot, 300.0, 900.0).is_err());
+        assert!(vertical_mv_spread_m(&shot, 300.0, 5.0).is_ok());
+    }
 }

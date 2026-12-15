@@ -29,7 +29,7 @@ export function downloadText(name, text, type) {
   link.href = url;
   link.download = name;
   link.click();
-  URL.revokeObjectURL(url);
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
 }
 
 export function downloadBase64(name, encoded) {
@@ -42,7 +42,7 @@ export function downloadBase64(name, encoded) {
   link.href = url;
   link.download = name;
   link.click();
-  URL.revokeObjectURL(url);
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
 }
 
 export function downloadSvg(name) {
@@ -101,6 +101,9 @@ export function downloadPng(name, selector) {
     link.href = canvas.toDataURL("image/png");
     link.download = name;
     link.click();
+  };
+  image.onerror = () => {
+    URL.revokeObjectURL(url);
   };
   image.src = url;
 }

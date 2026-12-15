@@ -697,3 +697,53 @@ fn truing_does_not_panic_when_existing_truing_field_is_malformed() {
     .unwrap();
     assert_eq!(applied["applied"], true);
 }
+
+#[test]
+fn solve_and_card_pdf_do_not_persist_state_when_validation_fails() {
+    let store = store();
+    let id = store.bootstrap().unwrap()["settings"]["active_profile_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    // Baseline solve to set known persisted values.
+    let before = store.bootstrap().unwrap()["settings"].clone();
+    let initial_range = before["last_range"].as_str().unwrap().to_string();
+    let initial_angular = before["angular"].as_str().unwrap().to_string();
+
+    // Trigger failure inside lead_of (invalid target_direction) after ballistic solve succeeds.
+    let err = solve(
+        &store,
+        &json!({
+            "profile_id": &id,
+            "range": {"text": "650 m", "unit": "m"},
+            "wind_speed": {"text": "0 mps", "unit": "mps"},
+            "wind_direction": "12oc",
+            "inclination": {"text": "0 deg", "unit": "deg"},
+            "current_air": air(),
+            "angular": "MOA",
+            "target_speed": {"text": "5 mps", "unit": "mps"},
+            "target_direction": "not-a-direction"
+        }),
+    );
+    assert!(err.is_err());
+    let after = store.bootstrap().unwrap()["settings"].clone();
+    assert_eq!(after["last_range"], initial_range);
+    assert_eq!(after["angular"], initial_angular);
+
+    // Baseline paper size, then fail card_pdf_bytes with an invalid range_card step.
+    store.remember_paper("a4").unwrap();
+    let pdf_err = card_pdf_bytes(
+        &store,
+        &json!({
+            "profile_id": &id,
+            "page": "letter",
+            "from": {"text": "500 m", "unit": "m"},
+            "to": {"text": "100 m", "unit": "m"},
+            "step": {"text": "50 m", "unit": "m"},
+            "current_air": air()
+        }),
+    );
+    assert!(pdf_err.is_err());
+    assert_eq!(store.paper_id().unwrap(), "a4");
+}

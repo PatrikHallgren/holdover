@@ -113,12 +113,12 @@ fn read_location(bytes: &[u8]) -> (Option<f64>, Option<f64>) {
         return (None, None);
     };
     (
-        gps_degrees(&exif, Tag::GPSLatitude, Tag::GPSLatitudeRef),
-        gps_degrees(&exif, Tag::GPSLongitude, Tag::GPSLongitudeRef),
+        gps_degrees(&exif, Tag::GPSLatitude, Tag::GPSLatitudeRef, 90.0),
+        gps_degrees(&exif, Tag::GPSLongitude, Tag::GPSLongitudeRef, 180.0),
     )
 }
 
-fn gps_degrees(exif: &exif::Exif, tag: Tag, reference: Tag) -> Option<f64> {
+fn gps_degrees(exif: &exif::Exif, tag: Tag, reference: Tag, max_abs: f64) -> Option<f64> {
     let field = exif.get_field(tag, In::PRIMARY)?;
     let coords = match &field.value {
         exif::Value::Rational(items) if items.len() >= 3 => items,
@@ -133,7 +133,11 @@ fn gps_degrees(exif: &exif::Exif, tag: Tag, reference: Tag) -> Option<f64> {
         .map(|item| item.display_value().to_string())
         .unwrap_or_default();
     let negative = text.contains('S') || text.contains('W');
-    Some(if negative { -degrees } else { degrees })
+    let signed = if negative { -degrees } else { degrees };
+    if !signed.is_finite() || !(-max_abs..=max_abs).contains(&signed) {
+        return None;
+    }
+    Some(signed)
 }
 
 fn orient(image: DynamicImage, orientation: u32) -> DynamicImage {
@@ -280,5 +284,51 @@ mod tests {
         png.extend_from_slice(&[0u8; 4]);
         assert_eq!(prepare_photo(&png, "bomb.png").unwrap_err(), "photo-decode");
         assert_eq!(raster_from_bytes(&png).unwrap_err(), "photo-decode");
+    }
+
+    fn jpeg_with_custom_gps(rationals: [(u32, u32); 6]) -> Vec<u8> {
+        let mut tiff = Vec::new();
+        tiff.extend_from_slice(b"II");
+        tiff.extend_from_slice(&42u16.to_le_bytes());
+        tiff.extend_from_slice(&8u32.to_le_bytes());
+        tiff.extend_from_slice(&2u16.to_le_bytes());
+        push_entry(&mut tiff, 0x0112, 3, 1, 1);
+        push_entry(&mut tiff, 0x8825, 4, 1, 38);
+        tiff.extend_from_slice(&0u32.to_le_bytes());
+        tiff.extend_from_slice(&4u16.to_le_bytes());
+        push_entry(&mut tiff, 0x0001, 2, 2, u32::from_le_bytes(*b"N\0\0\0"));
+        push_entry(&mut tiff, 0x0002, 5, 3, 92);
+        push_entry(&mut tiff, 0x0003, 2, 2, u32::from_le_bytes(*b"E\0\0\0"));
+        push_entry(&mut tiff, 0x0004, 5, 3, 116);
+        tiff.extend_from_slice(&0u32.to_le_bytes());
+        for (num, den) in rationals {
+            tiff.extend_from_slice(&num.to_le_bytes());
+            tiff.extend_from_slice(&den.to_le_bytes());
+        }
+        let mut app = b"Exif\0\0".to_vec();
+        app.extend_from_slice(&tiff);
+        let length = (app.len() + 2) as u16;
+        let mut segment = vec![0xFF, 0xE1];
+        segment.extend_from_slice(&length.to_be_bytes());
+        segment.extend_from_slice(&app);
+        let jpeg = jpeg_wide();
+        let mut out = vec![0xFF, 0xD8];
+        out.extend_from_slice(&segment);
+        out.extend_from_slice(&jpeg[2..]);
+        out
+    }
+
+    #[test]
+    fn out_of_range_and_non_finite_exif_gps_coordinates_are_ignored() {
+        let out_of_range =
+            jpeg_with_custom_gps([(95, 1), (0, 1), (0, 1), (185, 1), (0, 1), (0, 1)]);
+        let prepared = prepare_photo(&out_of_range, "bad_gps.jpg").unwrap();
+        assert!(prepared.latitude.is_none());
+        assert!(prepared.longitude.is_none());
+
+        let non_finite = jpeg_with_custom_gps([(59, 0), (0, 1), (0, 1), (18, 1), (0, 0), (0, 1)]);
+        let prepared = prepare_photo(&non_finite, "nan_gps.jpg").unwrap();
+        assert!(prepared.latitude.is_none());
+        assert!(prepared.longitude.is_none());
     }
 }

@@ -15,7 +15,7 @@ use holdover_core::{is_deleted, LanCommit, Stamped, SyncBase, SyncRecord, LAN_SC
 
 use crate::tls::LanError;
 
-pub use pair::{join_pair, join_pair_with, PairWait, Pending};
+pub use pair::{join_pair, join_pair_with, join_pair_with_stop, PairWait, Pending};
 pub use sync::{open_sync, open_sync_many, AcceptedSync, ClientSync, ListenerDoor, SyncListener};
 pub use wire::preview_value;
 
@@ -180,6 +180,98 @@ mod tests {
 
         let ok = recv_blobs(&mut Cursor::new(&wire), &[]).unwrap();
         assert!(ok.is_empty());
+    }
+
+    #[test]
+    fn blob_exchange_enforces_count_chunk_and_total_byte_caps() {
+        use std::collections::BTreeSet;
+        use std::io::Cursor;
+
+        use super::blobs::{recv_blobs_with_limits, MAX_BLOBS};
+        use crate::tls::sha256_hex;
+
+        // 1. Asking for more than MAX_BLOBS hashes is rejected.
+        let hashes: Vec<String> = (0..=MAX_BLOBS).map(|i| format!("h{i:04}")).collect();
+        let allowed: BTreeSet<String> = hashes.iter().cloned().collect();
+        let ask = serde_json::json!({"t": "need", "hashes": hashes});
+        assert_eq!(parse_asked_hashes(&ask, &allowed).unwrap_err().code, "blob");
+
+        // 2. Receiving more than max_blobs expected hashes is rejected.
+        let mut done_wire = Vec::new();
+        write_json(&mut done_wire, &serde_json::json!({"t": "blobs-done"})).unwrap();
+        let err = recv_blobs_with_limits(
+            &mut Cursor::new(&done_wire),
+            &["a".into(), "b".into(), "c".into()],
+            2,
+            1024,
+            256,
+        )
+        .unwrap_err();
+        assert_eq!(err.code, "blob");
+
+        // 3. A chunk whose decoded size exceeds max_chunk_bytes is rejected.
+        let pdf_a = b"%PDF-1.4 oversized chunk".to_vec();
+        let hash_a = sha256_hex(&pdf_a);
+        let mut chunk_wire = Vec::new();
+        write_json(
+            &mut chunk_wire,
+            &serde_json::json!({
+                "t": "blob-chunk",
+                "hash": hash_a,
+                "b64": base64::Engine::encode(&base64::engine::general_purpose::STANDARD, &pdf_a),
+                "final": true,
+            }),
+        )
+        .unwrap();
+        write_json(&mut chunk_wire, &serde_json::json!({"t": "blobs-done"})).unwrap();
+        let err = recv_blobs_with_limits(
+            &mut Cursor::new(&chunk_wire),
+            std::slice::from_ref(&hash_a),
+            10,
+            1024,
+            8,
+        )
+        .unwrap_err();
+        assert_eq!(err.code, "blob");
+
+        // 4. Total buffered bytes across multiple blobs exceeding max_total_bytes is rejected.
+        let pdf_b = b"%PDF-1.4 second blob here".to_vec();
+        let hash_b = sha256_hex(&pdf_b);
+        let mut multi_wire = Vec::new();
+        for (h, bytes) in [(&hash_a, &pdf_a), (&hash_b, &pdf_b)] {
+            write_json(
+                &mut multi_wire,
+                &serde_json::json!({
+                    "t": "blob-chunk",
+                    "hash": h,
+                    "b64": base64::Engine::encode(&base64::engine::general_purpose::STANDARD, bytes),
+                    "final": true,
+                }),
+            )
+            .unwrap();
+        }
+        write_json(&mut multi_wire, &serde_json::json!({"t": "blobs-done"})).unwrap();
+        // Total is pdf_a.len() + pdf_b.len() (49 bytes); cap at 30 bytes.
+        let err = recv_blobs_with_limits(
+            &mut Cursor::new(&multi_wire),
+            &[hash_a.clone(), hash_b.clone()],
+            10,
+            30,
+            64,
+        )
+        .unwrap_err();
+        assert_eq!(err.code, "blob");
+
+        // Same wire succeeds when total cap is sufficient.
+        let ok = recv_blobs_with_limits(
+            &mut Cursor::new(&multi_wire),
+            &[hash_a, hash_b],
+            10,
+            128,
+            64,
+        )
+        .unwrap();
+        assert_eq!(ok.len(), 2);
     }
 
     #[test]

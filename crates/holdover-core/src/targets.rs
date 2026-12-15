@@ -561,31 +561,25 @@ fn grid(id: &str, name: &str, cell_cm: f64, span_cm: f64) -> TargetDoc {
     doc.official_bounds = true;
     let half = span_cm / 2.0;
     let mark = cell_cm.min(1.0);
-    let mut fiducial = Vec::new();
+    let mut paths = vec![PathDoc {
+        role: "bounds".into(),
+        points: rect(span_cm, span_cm),
+        placeholder: false,
+        for_scoring: false,
+        closed: true,
+    }];
     for (sx, sy) in [(-1.0, -1.0), (1.0, -1.0), (1.0, 1.0), (-1.0, 1.0)] {
         let x = sx * half;
         let y = sy * half;
-        fiducial.push([x, y]);
-        fiducial.push([x - sx * mark, y]);
-        fiducial.push([x, y]);
-        fiducial.push([x, y - sy * mark]);
-    }
-    doc.paths = vec![
-        PathDoc {
-            role: "bounds".into(),
-            points: rect(span_cm, span_cm),
-            placeholder: false,
-            for_scoring: false,
-            closed: true,
-        },
-        PathDoc {
+        paths.push(PathDoc {
             role: "fiducial".into(),
-            points: fiducial,
+            points: vec![[x - sx * mark, y], [x, y], [x, y - sy * mark]],
             placeholder: false,
             for_scoring: false,
             closed: false,
-        },
-    ];
+        });
+    }
+    doc.paths = paths;
     doc
 }
 
@@ -704,6 +698,7 @@ fn parse_path(value: &Value) -> Result<PathDoc> {
     if raw.len() > 400 {
         return Err(Error::Invalid("an outline has too many points"));
     }
+    const MAX_COORD: f64 = 1.0e6;
     let mut points = Vec::new();
     for point in raw {
         let pair = point
@@ -712,12 +707,16 @@ fn parse_path(value: &Value) -> Result<PathDoc> {
             .ok_or(Error::Invalid("an outline point must be x and y"))?;
         let x = pair[0]
             .as_f64()
-            .filter(|v| v.is_finite())
-            .ok_or(Error::Invalid("an outline point must be a number"))?;
+            .filter(|v| v.is_finite() && v.abs() <= MAX_COORD)
+            .ok_or(Error::Invalid(
+                "an outline point must be a finite number within bounds",
+            ))?;
         let y = pair[1]
             .as_f64()
-            .filter(|v| v.is_finite())
-            .ok_or(Error::Invalid("an outline point must be a number"))?;
+            .filter(|v| v.is_finite() && v.abs() <= MAX_COORD)
+            .ok_or(Error::Invalid(
+                "an outline point must be a finite number within bounds",
+            ))?;
         points.push([x, y]);
     }
     if points.is_empty() {
@@ -1107,5 +1106,38 @@ mod tests {
             .rings
             .iter()
             .any(|ring| !ring.verified && (ring.diameter_cm - 25.0).abs() < 1e-9));
+    }
+
+    #[test]
+    fn grid_emits_separate_fiducial_paths_per_corner_and_parse_path_bounds_coords() {
+        let grid_target = target_by_id("grid-1cm").unwrap();
+        let fiducials: Vec<_> = grid_target
+            .paths
+            .iter()
+            .filter(|p| p.role == "fiducial")
+            .collect();
+        assert_eq!(fiducials.len(), 4);
+        for path in fiducials {
+            assert!(!path.closed);
+            assert_eq!(path.points.len(), 3);
+        }
+
+        let huge = json!({
+            "base_id": "custom",
+            "paths": [{
+                "role": "outline",
+                "points": [[0.0, 0.0], [1.0e9, 0.0]]
+            }]
+        });
+        assert!(apply_target_edit(&huge).is_err());
+
+        let ok = json!({
+            "base_id": "custom",
+            "paths": [{
+                "role": "outline",
+                "points": [[0.0, 0.0], [10.0, 10.0]]
+            }]
+        });
+        assert!(apply_target_edit(&ok).is_ok());
     }
 }

@@ -68,7 +68,7 @@ function chromeBin() {
     const found = spawnSync(bin, ["--version"], { encoding: "utf8" });
     if (found.status === 0) return bin;
   }
-  assert.fail("chrome is required to render the pairing picture");
+  return null;
 }
 
 function page(rail, main, large) {
@@ -266,9 +266,15 @@ test("an xml-prefixed picture is drawn in the main pane, with text and expiry", 
   assert.doesNotMatch(main, /<\?xml/);
 });
 
-test("the picture stays large on a desktop, a scaled desktop, and a narrow window", { timeout: 180000 }, async () => {
+test("the picture stays large on a desktop, a scaled desktop, and a narrow window", { timeout: 180000 }, async (t) => {
+  if (!chromeBin()) {
+    t.skip("chrome not installed");
+    return;
+  }
+  const shotDir = fs.mkdtempSync(path.join(os.tmpdir(), "holdover-pair-shots-"));
+  try {
   const html = page(lanRail(stateFor(view()), deps), lanPairCard(view(), NOW, deps), false);
-  const desktop = await render(html, { width: 1280, height: 800, scale: 1, shot: "/tmp/holdover-pair-desktop.png" });
+  const desktop = await render(html, { width: 1280, height: 800, scale: 1, shot: path.join(shotDir, "desktop.png") });
   assert.equal(desktop.railSvg, false);
   assert.equal(desktop.mainHasImg, true);
   assert.equal(desktop.mainHasRawSvg, false);
@@ -294,7 +300,7 @@ test("the picture stays large on a desktop, a scaled desktop, and a narrow windo
   const large = await render(page(lanRail(stateFor(view()), deps), lanPairCard(view(), NOW, deps), true), { width: 1280, height: 800, scale: 1 });
   assert.ok(Math.abs(large.sample.width - desktop.sample.width) < 8, JSON.stringify({ large: large.sample.width, desktop: desktop.sample.width }));
 
-  const narrow = await render(html, { width: 390, height: 844, scale: 2, shot: "/tmp/holdover-pair-narrow.png" });
+  const narrow = await render(html, { width: 390, height: 844, scale: 2, shot: path.join(shotDir, "narrow.png") });
   assert.equal(narrow.railSvg, false);
   assert.equal(narrow.mainHasImg, true);
   assert.equal(narrow.mainHasRawSvg, false);
@@ -321,4 +327,7 @@ test("the picture stays large on a desktop, a scaled desktop, and a narrow windo
   assert.equal(failed.textValue, TEXT);
   assert.ok(failed.alert.x > failed.rail.x + failed.rail.w - 2);
   assert.ok(failed.text.x > failed.rail.x + failed.rail.w - 2);
+  } finally {
+    fs.rmSync(shotDir, { recursive: true, force: true });
+  }
 });

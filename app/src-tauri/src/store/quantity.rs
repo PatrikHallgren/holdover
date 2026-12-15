@@ -9,7 +9,7 @@ use super::UnitSet;
 pub(super) fn quantity_text(si: f64, unit: &str) -> String {
     match format_quantity(si, unit) {
         Ok(number) => format!("{number} {unit}"),
-        Err(_) => format!("{} {unit}", format_number(si)),
+        Err(_) => format_number(si),
     }
 }
 

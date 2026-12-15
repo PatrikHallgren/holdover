@@ -24,8 +24,8 @@ use super::{
 use crate::discover::{bind_listener, bind_tailscale_listener};
 use crate::identity::{make_offer, Identity, Offer};
 use crate::tls::{
-    accept_tls, connect_tls, hex_encode, peer_spki_of, read_json, read_json_limit, server_config,
-    ClientStream, LanError,
+    accept_tls_until, connect_tls, hex_encode, peer_spki_of, read_json, read_json_limit_until,
+    server_config, ClientStream, LanError,
 };
 
 pub struct SyncListener {
@@ -244,20 +244,18 @@ impl AcceptedSync {
         stage: impl Fn(&str),
     ) -> Result<(), LanError> {
         stage("accept");
+        let deadline = Instant::now() + SYNC_HANDSHAKE;
         let tcp = self.tcp;
         if self.tailscale_only && !stream_is_tailscale(&tcp) {
             drop(tcp);
             return Err(LanError::new("not-tailscale"));
         }
-        let mut tls = match accept_tls(tcp, self.config.clone()) {
-            Ok(tls) => tls,
-            Err(_) => return Err(LanError::new("tls")),
-        };
+        let mut tls = accept_tls_until(tcp, self.config.clone(), deadline)?;
         let peer = match peer_spki_of(tls.conn.peer_certificates()) {
             Ok(peer) => peer,
             Err(_) => return Err(LanError::new("tls")),
         };
-        let hello = read_json_limit(&mut tls, PRE_AUTH_MAX_FRAME)?;
+        let hello = read_json_limit_until(&mut tls, PRE_AUTH_MAX_FRAME, deadline)?;
         let kind = msg_type(&hello);
         if kind == Some("pair-hello") {
             return finish_accepted_pair(

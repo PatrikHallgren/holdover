@@ -72,22 +72,38 @@ pub fn render_target_pdf(sheet: &TargetPrint) -> PrintedTarget {
     let height = round_pt(sheet.page_height_mm);
     let bar = round_pt(bar_mm);
     let margin_pt = round_pt(margin);
+    let usable_w_pt = (width - 2.0 * margin_pt).max(bar);
     let mut content = Content::new();
     let mut y = height - margin_pt;
-    content.text(margin_pt, y - 12.0, 12.0, &sheet.title);
+    content.text(
+        margin_pt,
+        y - 12.0,
+        12.0,
+        &clip(&sheet.title, usable_w_pt, 12.0),
+    );
     y -= 16.0;
     let scale_line = if denom == 1 {
         format!("Printed at 1:1. The bar below is {bar_mm:.0} mm on the paper.")
     } else {
         format!("Printed at 1:{denom}. The bar below is {bar_mm:.0} mm on the paper. The figure is smaller than life size.")
     };
-    content.text(margin_pt, y - 9.0, 8.0, &scale_line);
+    content.text(
+        margin_pt,
+        y - 9.0,
+        8.0,
+        &clip(&scale_line, usable_w_pt, 8.0),
+    );
     y -= 12.0;
     for note in &notes {
-        content.text(margin_pt, y - 8.0, 8.0, note);
+        content.text(margin_pt, y - 8.0, 8.0, &clip(note, usable_w_pt, 8.0));
         y -= 10.0;
     }
-    content.text(margin_pt, y - 9.0, 8.0, &format!("{bar_mm:.0} mm"));
+    content.text(
+        margin_pt,
+        y - 9.0,
+        8.0,
+        &clip(&format!("{bar_mm:.0} mm"), usable_w_pt, 8.0),
+    );
     y -= 12.0;
     content.scale_bar(margin_pt, y - 8.0, bar, 8.0);
     y -= 18.0;
@@ -200,17 +216,17 @@ fn layout(
         *y = height - margin;
     };
 
-    content.text(margin, y - 12.0, 12.0, &sheet.title);
+    content.text(margin, y - 12.0, 12.0, &clip(&sheet.title, usable, 12.0));
     y -= 16.0;
     if !sheet.subtitle.is_empty() {
-        content.text(margin, y - 10.0, 9.0, &sheet.subtitle);
+        content.text(margin, y - 10.0, 9.0, &clip(&sheet.subtitle, usable, 9.0));
         y -= 12.0;
     }
     for line in &sheet.meta {
         if y < margin + 80.0 {
             new_page(&mut content, &mut y);
         }
-        content.text(margin, y - 9.0, 8.0, line);
+        content.text(margin, y - 9.0, 8.0, &clip(line, usable, 8.0));
         y -= 11.0;
     }
     y -= 4.0;
@@ -218,7 +234,7 @@ fn layout(
     if y < margin + bar_h + 24.0 {
         new_page(&mut content, &mut y);
     }
-    content.text(margin, y - 9.0, 8.0, bar_label);
+    content.text(margin, y - 9.0, 8.0, &clip(bar_label, usable, 8.0));
     y -= 12.0;
     content.scale_bar(margin, y - bar_h, bar, bar_h);
     y -= bar_h + 10.0;
@@ -248,7 +264,7 @@ fn layout(
     if y < margin + 24.0 {
         new_page(&mut content, &mut y);
     }
-    content.text(margin, y - 8.0, 8.0, &sheet.footer);
+    content.text(margin, y - 8.0, 8.0, &clip(&sheet.footer, usable, 8.0));
     y -= 12.0;
     for line in wrap(&sheet.disclaimer, usable, 7.0) {
         if y < margin + 10.0 {
@@ -265,17 +281,44 @@ fn layout(
 }
 
 fn clip(text: &str, width: f64, font: f64) -> String {
-    let max_chars = ((width / (font * 0.5)).floor() as usize).max(1);
+    let max_chars = if width.is_finite() && font.is_finite() && width > 0.0 && font > 0.0 {
+        ((width / (font * 0.5)).floor() as usize).max(1)
+    } else {
+        1
+    };
     text.chars().take(max_chars).collect()
 }
 
 fn wrap(text: &str, width: f64, font: f64) -> Vec<String> {
-    let max_chars = ((width / (font * 0.5)).floor() as usize).max(8);
+    let max_chars = if width.is_finite() && font.is_finite() && width > 0.0 && font > 0.0 {
+        ((width / (font * 0.5)).floor() as usize).max(8)
+    } else {
+        8
+    };
     let mut lines = Vec::new();
     let mut line = String::new();
     for word in text.split_whitespace() {
+        let word_len = word.chars().count();
+        if word_len > max_chars {
+            if !line.is_empty() {
+                lines.push(std::mem::take(&mut line));
+            }
+            let mut chars = word.chars();
+            loop {
+                let chunk: String = chars.by_ref().take(max_chars).collect();
+                if chunk.is_empty() {
+                    break;
+                }
+                if chunk.chars().count() == max_chars {
+                    lines.push(chunk);
+                } else {
+                    line = chunk;
+                }
+            }
+            continue;
+        }
         let extra = if line.is_empty() { 0 } else { 1 };
-        if line.chars().count() + extra + word.chars().count() > max_chars && !line.is_empty() {
+        if line.chars().count() + extra + word_len > max_chars && !line.is_empty() {
             lines.push(std::mem::take(&mut line));
         }
         if !line.is_empty() {
@@ -399,9 +442,18 @@ fn pdf_escape(text: &str) -> String {
                 out.push('\\');
                 out.push(ch);
             }
+            '\u{2013}' => out.push_str("\\226"),
+            '\u{2014}' => out.push_str("\\227"),
+            '\u{2018}' => out.push_str("\\221"),
+            '\u{2019}' => out.push_str("\\222"),
+            '\u{201C}' => out.push_str("\\223"),
+            '\u{201D}' => out.push_str("\\224"),
+            '\u{2022}' => out.push_str("\\225"),
+            '\u{20AC}' => out.push_str("\\200"),
+            '\u{2212}' => out.push('-'),
             c if (c as u32) < 32 => out.push(' '),
             c if (c as u32) < 127 => out.push(c),
-            c if (c as u32) <= 255 => {
+            c if (0xA0..=0xFF).contains(&(c as u32)) => {
                 out.push('\\');
                 out.push_str(&format!("{:03o}", c as u32));
             }
@@ -613,5 +665,39 @@ mod tests {
         };
         let printed_nan = render_target_pdf(&nan_grid);
         assert!(printed_nan.pdf.starts_with(b"%PDF-1.4"));
+    }
+
+    #[test]
+    fn pdf_escape_maps_winansi_punctuation_and_rejects_c1_controls() {
+        assert_eq!(pdf_escape("a\u{2013}b\u{2014}c"), "a\\226b\\227c");
+        assert_eq!(
+            pdf_escape("\u{2018}hi\u{2019} \u{201C}yo\u{201D} \u{2022} \u{20AC}10 \u{2212}5"),
+            "\\221hi\\222 \\223yo\\224 \\225 \\20010 -5"
+        );
+        // C1 controls (U+0080..=U+009F) must not be emitted as raw Latin-1 octal bytes.
+        assert_eq!(pdf_escape("\u{0080}\u{009F}"), "??");
+        // Latin-1 supplement (0xA0..=0xFF) still maps to WinAnsi octal escapes.
+        assert_eq!(pdf_escape("°"), "\\260");
+    }
+
+    #[test]
+    fn wrap_splits_overlong_token_without_overflow_and_clips_fields() {
+        let token = "A".repeat(50);
+        let lines = wrap(&token, 40.0, 8.0);
+        assert!(lines.len() >= 5);
+        for line in &lines {
+            assert!(line.chars().count() <= 10, "line too long: {line}");
+        }
+        assert_eq!(lines.concat(), token);
+
+        let mut sheet = sample();
+        sheet.title = "T".repeat(500);
+        sheet.meta = vec!["M".repeat(500)];
+        sheet.footer = "F".repeat(500);
+        let pdf = render_card_pdf(card_page("compact").unwrap(), &sheet);
+        let text = String::from_utf8_lossy(&pdf);
+        assert!(!text.contains(&"T".repeat(200)));
+        assert!(!text.contains(&"M".repeat(200)));
+        assert!(!text.contains(&"F".repeat(200)));
     }
 }

@@ -78,14 +78,17 @@ impl Atmosphere {
         {
             return Err(Error::Invalid("temperature is outside -100 to 60 °C"));
         }
-        if !self.pressure_pa.is_finite() || self.pressure_pa < 0.0 {
-            return Err(Error::Invalid("pressure must be zero or positive"));
+        if !self.pressure_pa.is_finite() || self.pressure_pa < 0.0 || self.pressure_pa > 1_000_000.0
+        {
+            return Err(Error::Invalid(
+                "pressure must be between 0 and 1,000,000 Pa",
+            ));
         }
         if !self.humidity.is_finite() || !(0.0..=1.0).contains(&self.humidity) {
             return Err(Error::Invalid("humidity must be a fraction from 0 to 1"));
         }
-        if !self.altitude_m.is_finite() {
-            return Err(Error::Invalid("altitude is not finite"));
+        if !self.altitude_m.is_finite() || !(-10_000.0..=100_000.0).contains(&self.altitude_m) {
+            return Err(Error::Invalid("altitude is outside -10,000 to 100,000 m"));
         }
         Ok(())
     }
@@ -93,9 +96,15 @@ impl Atmosphere {
     pub fn state(&self) -> Result<AirState> {
         self.validate()?;
         let station = self.station_pressure_pa();
+        if !station.is_finite() {
+            return Err(Error::Invalid("station pressure is not finite"));
+        }
         let temperature_k = self.temperature_c + 273.15;
         if station <= 0.0 {
             let speed = (GAMMA_AIR * R_DRY * temperature_k).sqrt();
+            if !(speed.is_finite() && speed > 0.0) {
+                return Err(Error::Invalid("speed of sound is not finite and positive"));
+            }
             return Ok(AirState {
                 density_kg_m3: 0.0,
                 speed_of_sound_mps: speed,
@@ -112,6 +121,15 @@ impl Atmosphere {
         let density = dry / (R_DRY * temperature_k) + vapor / (R_VAPOR * temperature_k);
         let tv = virtual_temperature_k(temperature_k, station, vapor);
         let speed = (GAMMA_AIR * R_DRY * tv).sqrt();
+        if !(density.is_finite()
+            && density > 0.0
+            && station.is_finite()
+            && station > 0.0
+            && speed.is_finite()
+            && speed > 0.0)
+        {
+            return Err(Error::Invalid("atmosphere produced non-physical air state"));
+        }
         Ok(AirState {
             density_kg_m3: density,
             speed_of_sound_mps: speed,
@@ -262,5 +280,26 @@ mod tests {
         let state = atmo.state().unwrap();
         assert_eq!(state.density_kg_m3, 0.0);
         assert!(state.speed_of_sound_mps.is_finite());
+    }
+
+    #[test]
+    fn out_of_bounds_altitude_and_pressure_are_rejected() {
+        for bad_alt in [-1.0e308, 1.0e308, -20_000.0, 200_000.0] {
+            let mut atmo = Atmosphere::icao();
+            atmo.pressure_kind = PressureKind::SeaLevel;
+            atmo.altitude_m = bad_alt;
+            assert!(
+                atmo.state().is_err(),
+                "expected altitude {bad_alt} to be rejected"
+            );
+        }
+        for bad_pressure in [-1.0, 1.0e308, 2_000_000.0] {
+            let mut atmo = Atmosphere::icao();
+            atmo.pressure_pa = bad_pressure;
+            assert!(
+                atmo.state().is_err(),
+                "expected pressure {bad_pressure} to be rejected"
+            );
+        }
     }
 }

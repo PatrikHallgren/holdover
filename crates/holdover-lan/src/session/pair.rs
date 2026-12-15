@@ -14,9 +14,12 @@ use super::{accept_one, socket_for, stream_is_tailscale, Peer, PREVIEW_WAIT, PRE
 use crate::discover::bind_listener;
 use crate::identity::{make_offer, pin_from_hex, Identity, Offer};
 use crate::tls::{
-    accept_tls, connect_tls, ct_eq, hex_encode, peer_spki_of, read_json, read_json_limit,
-    server_config, token_hash, LanError, ServerStream,
+    accept_tls_until, connect_tls, ct_eq, hex_encode, peer_spki_of, read_json,
+    read_json_limit_until, read_json_poll, server_config, token_hash, LanError, ServerStream,
 };
+
+/// Polling slice while awaiting a remote pairing decision so cancel exits promptly.
+const PAIR_POLL: Duration = Duration::from_millis(250);
 
 pub struct PairWait {
     listener: TcpListener,
@@ -107,21 +110,10 @@ impl PairWait {
         }
         // A socket that never starts TLS must not sit here for the whole
         // accept wait. The phone may have another address connected.
-        stream
-            .set_read_timeout(Some(Duration::from_secs(2)))
-            .map_err(|_| LanError::new("disconnected"))?;
-        stream
-            .set_write_timeout(Some(Duration::from_secs(2)))
-            .map_err(|_| LanError::new("disconnected"))?;
-        let mut tls = accept_tls(stream, self.config.clone()).map_err(|err| {
-            if err.code == "tls" {
-                LanError::new("tls")
-            } else {
-                err
-            }
-        })?;
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let mut tls = accept_tls_until(stream, self.config.clone(), deadline)?;
         let peer = peer_spki_of(tls.conn.peer_certificates())?;
-        let hello = read_json_limit(&mut tls, PRE_AUTH_MAX_FRAME)?;
+        let hello = read_json_limit_until(&mut tls, PRE_AUTH_MAX_FRAME, deadline)?;
         if msg_type(&hello) != Some("pair-hello") {
             refuse(&mut tls, "pair-invalid")?;
             return Err(LanError::new("pair-invalid"));
@@ -305,6 +297,20 @@ pub fn join_pair_with(
     offer: &Offer,
     now: u64,
     timeout: Duration,
+    progress: impl FnMut(&str),
+) -> Result<Peer, LanError> {
+    let never = AtomicBool::new(false);
+    join_pair_with_stop(identity, offer, now, timeout, &never, progress)
+}
+
+/// Like `join_pair_with`, but polls `stop` so cancelling a pairing wait exits
+/// within ~250 ms instead of blocking for `PREVIEW_WAIT`.
+pub fn join_pair_with_stop(
+    identity: &Identity,
+    offer: &Offer,
+    now: u64,
+    timeout: Duration,
+    stop: &AtomicBool,
     mut progress: impl FnMut(&str),
 ) -> Result<Peer, LanError> {
     if offer.schema > LAN_SCHEMA {
@@ -342,16 +348,24 @@ pub fn join_pair_with(
     }
     let deadline = Instant::now() + timeout;
     loop {
+        if stop.load(Ordering::SeqCst) {
+            return Err(LanError::new("disconnected"));
+        }
         let remaining = deadline.saturating_duration_since(Instant::now());
         if remaining.is_zero() {
             break;
         }
-        let (host, stream) = match rx.recv_timeout(remaining) {
+        let (host, stream) = match rx.recv_timeout(remaining.min(PAIR_POLL)) {
             Ok(item) => item,
-            Err(_) => break,
+            Err(mpsc::RecvTimeoutError::Timeout) => continue,
+            Err(mpsc::RecvTimeoutError::Disconnected) => break,
         };
-        match pair_on_stream(stream, identity, offer, pin, &host, &mut progress) {
+        if stop.load(Ordering::SeqCst) {
+            return Err(LanError::new("disconnected"));
+        }
+        match pair_on_stream(stream, identity, offer, pin, &host, stop, &mut progress) {
             Ok(peer) => return Ok(peer),
+            Err(err) if stop.load(Ordering::SeqCst) => return Err(err),
             Err(err) if matches!(err.code.as_str(), "tls" | "pair-pin" | "disconnected") => {
                 last = err;
             }
@@ -367,13 +381,20 @@ fn pair_on_stream(
     offer: &Offer,
     pin: [u8; 32],
     host: &str,
+    stop: &AtomicBool,
     progress: &mut impl FnMut(&str),
 ) -> Result<Peer, LanError> {
+    if stop.load(Ordering::SeqCst) {
+        return Err(LanError::new("disconnected"));
+    }
     // The handshake is short. The wait after the hello is the other person
     // reading the request and pressing Accept.
     let _ = stream.set_read_timeout(Some(Duration::from_secs(4)));
     let _ = stream.set_write_timeout(Some(Duration::from_secs(4)));
     let mut tls = connect_tls(stream, identity, pin)?;
+    if stop.load(Ordering::SeqCst) {
+        return Err(LanError::new("disconnected"));
+    }
     send_wire(
         &mut tls,
         &WireOut::PairHello {
@@ -384,10 +405,13 @@ fn pair_on_stream(
             hosts: crate::discover::tailscale_hosts(),
         },
     )?;
-    let _ = tls.sock.set_read_timeout(Some(PREVIEW_WAIT));
+    let await_deadline = Instant::now() + PREVIEW_WAIT;
     let _ = tls.sock.set_write_timeout(Some(PREVIEW_WAIT));
     progress("awaiting");
-    let reply = read_json(&mut tls)?;
+    let reply = read_json_poll(&mut tls, await_deadline, PAIR_POLL, stop)?;
+    if stop.load(Ordering::SeqCst) {
+        return Err(LanError::new("disconnected"));
+    }
     let kind = msg_type(&reply).unwrap_or("");
     if kind == "pair-reject" {
         return Err(LanError::new(msg_code(&reply, "pair-invalid")));
@@ -406,6 +430,11 @@ fn pair_on_stream(
             "schema-older"
         }));
     }
+    let remaining = await_deadline.saturating_duration_since(Instant::now());
+    if remaining.is_zero() {
+        return Err(LanError::new("disconnected"));
+    }
+    let _ = tls.sock.set_write_timeout(Some(remaining));
     send_wire(&mut tls, &WireOut::PairAck)?;
     Ok(Peer {
         device_id: reply
