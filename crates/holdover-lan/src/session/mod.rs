@@ -181,4 +181,38 @@ mod tests {
         let ok = recv_blobs(&mut Cursor::new(&wire), &[]).unwrap();
         assert!(ok.is_empty());
     }
+
+    #[test]
+    fn wire_library_round_trips_base_seen_and_devices() {
+        use super::{wire, Library};
+        use holdover_core::{SeenRevision, SyncBase};
+        use std::collections::BTreeMap;
+        let mut bases = BTreeMap::new();
+        bases.insert(
+            "r1".to_string(),
+            SyncBase {
+                device_id: "desk".to_string(),
+                revision: 2,
+                updated_at: "2026-11-01T00:00:02.000Z".to_string(),
+                deleted: false,
+                devices: vec!["phone".to_string()],
+                seen: vec![SeenRevision {
+                    device_id: "phone".to_string(),
+                    revision: 2,
+                    updated_at: "2026-11-01T00:00:03.000Z".to_string(),
+                    deleted: false,
+                }],
+                fields: BTreeMap::new(),
+            },
+        );
+        let lib = Library {
+            records: Vec::new(),
+            bases: bases.clone(),
+        };
+        let encoded = wire::library_value(&lib);
+        let decoded = wire::parse_library(&encoded).unwrap();
+        let base = decoded.bases.get("r1").expect("r1 base");
+        assert_eq!(base.devices, vec!["phone".to_string()]);
+        assert_eq!(base.seen, bases["r1"].seen);
+    }
 }

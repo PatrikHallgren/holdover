@@ -903,6 +903,20 @@ struct PairFinish<'a> {
     decision: &'a Mutex<Option<bool>>,
     pair_gen: &'a AtomicU64,
     expected: u64,
+    door: &'a ListenerDoor,
+}
+
+fn disarm_pair_view(shared: &Mutex<LanView>, door: &ListenerDoor, code: Option<&str>) {
+    door.clear_pairing();
+    if let Ok(mut view) = shared.lock() {
+        if view.mode == LanMode::Pair {
+            view.mode = LanMode::Listen;
+        }
+        view.clear_pair_fields();
+        if let Some(code) = code {
+            view.code = code.to_string();
+        }
+    }
 }
 
 fn finish_desktop_pair(
@@ -924,6 +938,7 @@ fn finish_desktop_pair(
             let mut hosts = pending.client_hosts().to_vec();
             match pending.accept_with(desk.name, desk.device) {
                 Ok(mut peer) => {
+                    desk.door.clear_pairing();
                     if is_tailscale(&peer.host) && !hosts.iter().any(|item| item == &peer.host) {
                         hosts.push(peer.host.clone());
                     }
@@ -944,19 +959,24 @@ fn finish_desktop_pair(
                     Ok(())
                 }
                 Err(err) => {
-                    if let Ok(mut view) = desk.shared.lock() {
-                        view.code = err.code.clone();
-                    }
+                    disarm_pair_view(desk.shared, desk.door, Some(&err.code));
+                    lan_log_detail("pair-accept", &err.code, "");
                     Err(err)
                 }
             }
         }
         Some(false) => {
             let _ = pending.reject();
+            disarm_pair_view(desk.shared, desk.door, None);
+            lan_log_detail("pair-decide", "rejected", "");
             Ok(())
         }
         None => {
             let _ = pending.reject();
+            if desk.pair_gen.load(Ordering::SeqCst) == desk.expected {
+                disarm_pair_view(desk.shared, desk.door, Some("pair-expired"));
+                lan_log_detail("pair-decide", "timeout", "");
+            }
             Err(LanError::new("disconnected"))
         }
     }
@@ -1042,14 +1062,16 @@ impl Drop for ApplyGuard {
 
 fn listen_loop(mut listener: SyncListener, stop: Arc<AtomicBool>, ctx: ListenCtx) {
     let active_conns = Arc::new(AtomicUsize::new(0));
+    let door = listener.share();
     while !stop.load(Ordering::SeqCst) {
         match listener.accept_sync(Duration::from_secs(1)) {
             Ok(accepted) => {
                 if let Some(slot) = try_acquire_inbound(&active_conns) {
                     let ctx = ctx.clone();
+                    let door = door.clone();
                     thread::spawn(move || {
                         let _slot = slot;
-                        serve_inbound(ctx, accepted);
+                        serve_inbound(ctx, door, accepted);
                     });
                 } else {
                     drop(accepted);
@@ -1070,7 +1092,11 @@ fn listen_loop(mut listener: SyncListener, stop: Arc<AtomicBool>, ctx: ListenCtx
     }
 }
 
-fn serve_inbound(ctx: ListenCtx, mut accepted: holdover_lan::AcceptedSync) {
+fn serve_inbound(
+    ctx: ListenCtx,
+    door: Arc<ListenerDoor>,
+    mut accepted: holdover_lan::AcceptedSync,
+) {
     let ListenCtx {
         store,
         shared,
@@ -1079,6 +1105,7 @@ fn serve_inbound(ctx: ListenCtx, mut accepted: holdover_lan::AcceptedSync) {
         decision,
         pair_gen,
     } = ctx;
+    let was_pair = Arc::new(AtomicBool::new(false));
     let outcome = panic::catch_unwind(AssertUnwindSafe(|| {
         let pins = {
             let guard = store.lock().map_err(|_| LanError::new("busy"))?;
@@ -1091,8 +1118,11 @@ fn serve_inbound(ctx: ListenCtx, mut accepted: holdover_lan::AcceptedSync) {
         let store_pair = store.clone();
         let decision_pair = decision.clone();
         let pair_gen_pair = pair_gen.clone();
+        let door_pair = door.clone();
+        let was_pair_cb = was_pair.clone();
         let expected_gen = pair_gen.load(Ordering::SeqCst);
         accepted.on_pair(move |pending| {
+            was_pair_cb.store(true, Ordering::SeqCst);
             finish_desktop_pair(
                 pending,
                 PairFinish {
@@ -1103,6 +1133,7 @@ fn serve_inbound(ctx: ListenCtx, mut accepted: holdover_lan::AcceptedSync) {
                     decision: decision_pair.as_ref(),
                     pair_gen: pair_gen_pair.as_ref(),
                     expected: expected_gen,
+                    door: door_pair.as_ref(),
                 },
             )
         });
@@ -1125,6 +1156,9 @@ fn serve_inbound(ctx: ListenCtx, mut accepted: holdover_lan::AcceptedSync) {
     }));
     match outcome {
         Ok(Ok(())) => {
+            if was_pair.load(Ordering::SeqCst) {
+                return;
+            }
             if let Ok(mut view) = shared.lock() {
                 if view.mode == LanMode::Pair || view.mode == LanMode::Paired {
                     return;

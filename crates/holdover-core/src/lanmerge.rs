@@ -118,6 +118,7 @@ pub struct LanRow {
     pub remote: Option<Stamped>,
     pub(crate) auto_fields: BTreeMap<String, Value>,
     pub(crate) auto_stamps: BTreeMap<String, FieldStamp>,
+    pub(crate) existing_base: Option<SyncBase>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -126,10 +127,56 @@ pub struct LanPreview {
     pub rows: Vec<LanRow>,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RecordStamp {
+    pub device_id: String,
+    pub revision: i64,
+    pub updated_at: String,
+    pub deleted_at: Option<String>,
+}
+
+impl RecordStamp {
+    pub fn from_record(record: &SyncRecord) -> Self {
+        Self {
+            device_id: record.device_id.clone(),
+            revision: record.revision,
+            updated_at: record.updated_at.clone(),
+            deleted_at: record.deleted_at.clone(),
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct LanCommit {
     pub writes: Vec<Stamped>,
     pub bases: Vec<(String, SyncBase)>,
+    /// Preview-time local record stamps for optimistic concurrency checks at apply time.
+    /// `None` means the record did not exist locally at preview time.
+    pub expected_local: BTreeMap<String, Option<RecordStamp>>,
+}
+
+impl LanCommit {
+    /// Re-key `expected_local` against the responder's snapshot (`row.remote`)
+    /// when `lan_preview` was called as `lan_preview(initiator, responder)`.
+    pub fn for_responder(mut self, preview: &LanPreview) -> Self {
+        let mut expected = BTreeMap::new();
+        for row in &preview.rows {
+            if row.status == MergeStatus::Unchanged {
+                continue;
+            }
+            expected.insert(
+                row.id.clone(),
+                row.remote
+                    .as_ref()
+                    .map(|s| RecordStamp::from_record(&s.record)),
+            );
+        }
+        for write in &self.writes {
+            expected.entry(write.record.id.clone()).or_insert(None);
+        }
+        self.expected_local = expected;
+        self
+    }
 }
 
 /// Top-level fields, plus one field per truing-history entry.
@@ -224,16 +271,26 @@ pub fn lan_commit(
 ) -> Result<LanCommit, SyncError> {
     let mut writes = Vec::new();
     let mut bases = Vec::new();
+    let mut expected_local = BTreeMap::new();
     for row in &preview.rows {
         if row.status == MergeStatus::Unchanged {
-            if let Some(base) = anchor(row) {
+            if let Some(mut base) = anchor(row) {
+                merge_base_memory(&mut base, row.existing_base.as_ref());
                 bases.push((row.id.clone(), base));
             }
             continue;
         }
+        expected_local.insert(
+            row.id.clone(),
+            row.local
+                .as_ref()
+                .map(|s| RecordStamp::from_record(&s.record)),
+        );
         if row.status != MergeStatus::Conflict {
             let merged = row.merged.clone().ok_or(SyncError::BadRecord("merge"))?;
-            bases.push((row.id.clone(), base_from(&merged)));
+            let mut base = base_from(&merged);
+            merge_base_memory(&mut base, row.existing_base.as_ref());
+            bases.push((row.id.clone(), base));
             writes.push(merged);
             continue;
         }
@@ -242,23 +299,31 @@ pub fn lan_commit(
             LanChoice::KeepMine => {
                 let kept = row.local.clone().ok_or(SyncError::BadRecord("local"))?;
                 let mut base = base_from(&kept);
+                merge_base_memory(&mut base, row.existing_base.as_ref());
                 if let Some(remote) = row.remote.as_ref() {
-                    if kept.record.device_id != remote.record.device_id {
+                    if kept.record.device_id != remote.record.device_id
+                        && !base.devices.iter().any(|d| d == &remote.record.device_id)
+                    {
                         base.devices.push(remote.record.device_id.clone());
                     }
-                    base.seen.push(SeenRevision {
+                    let entry = SeenRevision {
                         device_id: remote.record.device_id.clone(),
                         revision: remote.record.revision,
                         updated_at: remote.record.updated_at.clone(),
                         deleted: is_deleted(&remote.record),
-                    });
+                    };
+                    if !base.seen.iter().any(|s| s == &entry) {
+                        base.seen.push(entry);
+                    }
                 }
                 bases.push((row.id.clone(), base));
                 writes.push(kept);
             }
             LanChoice::TakeTheirs => {
                 let taken = row.remote.clone().ok_or(SyncError::BadRecord("remote"))?;
-                bases.push((row.id.clone(), base_from(&taken)));
+                let mut base = base_from(&taken);
+                merge_base_memory(&mut base, row.existing_base.as_ref());
+                bases.push((row.id.clone(), base));
                 writes.push(taken);
             }
             LanChoice::KeepBoth { copy_id } => {
@@ -287,18 +352,27 @@ pub fn lan_commit(
                     record: copy,
                     fields,
                 };
-                bases.push((row.id.clone(), base_from(&local)));
+                let mut base = base_from(&local);
+                merge_base_memory(&mut base, row.existing_base.as_ref());
+                bases.push((row.id.clone(), base));
                 bases.push((copy_id.clone(), base_from(&copied)));
+                expected_local.entry(copy_id.clone()).or_insert(None);
                 writes.push(copied);
             }
             LanChoice::Fields(picks) => {
                 let merged = merge_fields(row, picks)?;
-                bases.push((row.id.clone(), base_from(&merged)));
+                let mut base = base_from(&merged);
+                merge_base_memory(&mut base, row.existing_base.as_ref());
+                bases.push((row.id.clone(), base));
                 writes.push(merged);
             }
         }
     }
-    Ok(LanCommit { writes, bases })
+    Ok(LanCommit {
+        writes,
+        bases,
+        expected_local,
+    })
 }
 
 fn plan_one(
@@ -307,12 +381,14 @@ fn plan_one(
     local_base: Option<&SyncBase>,
     remote_base: Option<&SyncBase>,
 ) -> LanRow {
-    match (local, remote) {
+    let mut row = match (local, remote) {
         (None, None) => unreachable!("an id came from a record"),
         (Some(local), None) => one_sided(local, true),
         (None, Some(remote)) => one_sided(remote, false),
         (Some(local), Some(remote)) => both(local, remote, local_base, remote_base),
-    }
+    };
+    row.existing_base = combine_base_memory(local_base, remote_base);
+    row
 }
 
 fn one_sided(row: &Stamped, push: bool) -> LanRow {
@@ -349,6 +425,7 @@ fn one_sided(row: &Stamped, push: bool) -> LanRow {
         remote: (!push).then(|| row.clone()),
         auto_fields: BTreeMap::new(),
         auto_stamps: BTreeMap::new(),
+        existing_base: None,
     }
 }
 
@@ -409,6 +486,7 @@ fn both(
                 remote: Some(remote.clone()),
                 auto_fields: BTreeMap::new(),
                 auto_stamps: BTreeMap::new(),
+                existing_base: None,
             };
         }
         return conflict_row(local, remote, Vec::new(), false);
@@ -472,6 +550,7 @@ fn both(
         remote: Some(remote.clone()),
         auto_fields: BTreeMap::new(),
         auto_stamps: BTreeMap::new(),
+        existing_base: None,
     }
 }
 
@@ -521,6 +600,7 @@ fn append_only(
         remote: Some(remote.clone()),
         auto_fields: BTreeMap::new(),
         auto_stamps: BTreeMap::new(),
+        existing_base: None,
     }
 }
 
@@ -540,6 +620,7 @@ fn unchanged(local: &Stamped, remote: &Stamped) -> LanRow {
         remote: Some(remote.clone()),
         auto_fields: BTreeMap::new(),
         auto_stamps: BTreeMap::new(),
+        existing_base: None,
     }
 }
 
@@ -582,6 +663,7 @@ fn conflict_row_with_auto(
         remote: Some(remote.clone()),
         auto_fields,
         auto_stamps,
+        existing_base: None,
     }
 }
 
@@ -629,7 +711,9 @@ fn assemble(
     stamps: BTreeMap<String, FieldStamp>,
 ) -> Stamped {
     let mut record = local.record.clone();
-    record.body = body_from_fields(&chosen);
+    let mut body = body_from_fields(&chosen);
+    preserve_coords(&local.record, &remote.record, &mut body);
+    record.body = body;
     record.kind = local.record.kind.clone();
     record.deleted_at = None;
     let mut latest: Option<&FieldStamp> = None;
@@ -662,10 +746,72 @@ fn anchor(row: &LanRow) -> Option<SyncBase> {
     Some(base_from(stamped))
 }
 
+fn preserve_coords(local: &SyncRecord, remote: &SyncRecord, body: &mut Value) {
+    let Some(target) = body.as_object_mut() else {
+        return;
+    };
+    let local_obj = local.body.as_object();
+    let remote_obj = remote.body.as_object();
+    let remote_later = later_time(&remote.updated_at, &local.updated_at);
+    for &key in PRIVATE_KEYS {
+        if key == "serial" {
+            continue;
+        }
+        let lv = local_obj.and_then(|m| m.get(key));
+        let rv = remote_obj.and_then(|m| m.get(key));
+        let picked = match (lv, rv) {
+            (Some(l), Some(r)) => {
+                if remote_later {
+                    Some(r)
+                } else {
+                    Some(l)
+                }
+            }
+            (Some(l), None) => Some(l),
+            (None, Some(r)) => Some(r),
+            (None, None) => None,
+        };
+        if let Some(value) = picked {
+            target.insert(key.to_string(), value.clone());
+        }
+    }
+}
+
 fn base_from(row: &Stamped) -> SyncBase {
     let mut base = SyncBase::from_record(&row.record);
     base.fields = row.fields.clone();
     base
+}
+
+fn combine_base_memory(
+    local_base: Option<&SyncBase>,
+    remote_base: Option<&SyncBase>,
+) -> Option<SyncBase> {
+    let mut combined = match (local_base, remote_base) {
+        (Some(base), _) => base.clone(),
+        (None, Some(base)) => base.clone(),
+        (None, None) => return None,
+    };
+    if let Some(other) = remote_base {
+        merge_base_memory(&mut combined, Some(other));
+    }
+    Some(combined)
+}
+
+fn merge_base_memory(target: &mut SyncBase, existing: Option<&SyncBase>) {
+    let Some(existing) = existing else {
+        return;
+    };
+    for device in &existing.devices {
+        if !target.devices.iter().any(|d| d == device) {
+            target.devices.push(device.clone());
+        }
+    }
+    for entry in &existing.seen {
+        if !target.seen.iter().any(|s| s == entry) {
+            target.seen.push(entry.clone());
+        }
+    }
 }
 
 fn values_of(row: &Stamped) -> BTreeMap<String, Value> {
@@ -1338,5 +1484,143 @@ mod tests {
         let bases = BTreeMap::from([("c1".into(), base)]);
         let preview = lan_preview(&[local_deleted], &[ancestor], &bases, &bases);
         assert_eq!(preview.rows[0].status, MergeStatus::Deleted);
+    }
+
+    #[test]
+    fn unchanged_commit_preserves_seen_and_devices_memory() {
+        let desk = row(
+            "r1",
+            "desk",
+            2,
+            "2026-11-01T00:00:02.000Z",
+            json!({"label": "Desk"}),
+            &[("label", "desk", 2, "2026-11-01T00:00:02.000Z")],
+        );
+        let phone = row(
+            "r1",
+            "phone",
+            2,
+            "2026-11-01T00:00:03.000Z",
+            json!({"label": "Phone"}),
+            &[("label", "phone", 2, "2026-11-01T00:00:03.000Z")],
+        );
+        let preview1 = lan_preview(
+            std::slice::from_ref(&desk),
+            std::slice::from_ref(&phone),
+            &BTreeMap::new(),
+            &BTreeMap::new(),
+        );
+        let choices = BTreeMap::from([("r1".into(), LanChoice::KeepMine)]);
+        let commit1 = lan_commit(&preview1, &choices).unwrap();
+        let kept_base = commit1.bases[0].1.clone();
+        assert_eq!(kept_base.seen.len(), 1);
+        assert_eq!(kept_base.devices, vec!["phone".to_string()]);
+
+        // Second sync is a no-op (Unchanged) — committing it must carry forward seen & devices.
+        let local_bases = BTreeMap::from([("r1".into(), kept_base.clone())]);
+        let preview2 = lan_preview(
+            std::slice::from_ref(&desk),
+            std::slice::from_ref(&desk),
+            &local_bases,
+            &local_bases,
+        );
+        assert_eq!(preview2.rows[0].status, MergeStatus::Unchanged);
+        let commit2 = lan_commit(&preview2, &BTreeMap::new()).unwrap();
+        let carried = &commit2.bases[0].1;
+        assert_eq!(carried.seen, kept_base.seen);
+        assert_eq!(carried.devices, kept_base.devices);
+
+        // If a third device later presents the old rejected phone revision, it stays Unchanged.
+        let local_bases3 = BTreeMap::from([("r1".into(), carried.clone())]);
+        let preview3 = lan_preview(&[desk], &[phone], &local_bases3, &BTreeMap::new());
+        assert_eq!(preview3.rows[0].status, MergeStatus::Unchanged);
+    }
+
+    #[test]
+    fn field_merge_preserves_coordinates_for_both_include_location_modes() {
+        use crate::sync::merge_private;
+
+        let ancestor = row(
+            "a1",
+            "desk",
+            1,
+            "2026-11-01T00:00:01.000Z",
+            json!({"label": "Range", "temperature": "15 C", "latitude": 59.33, "longitude": 18.06}),
+            &[
+                ("label", "desk", 1, "2026-11-01T00:00:01.000Z"),
+                ("temperature", "desk", 1, "2026-11-01T00:00:01.000Z"),
+            ],
+        );
+        let base = base_for(&ancestor);
+        // Desk edits label, keeps local coordinates.
+        let desk = row(
+            "a1",
+            "desk",
+            2,
+            "2026-11-01T00:00:02.000Z",
+            json!({"label": "Home Range", "temperature": "15 C", "latitude": 59.33, "longitude": 18.06}),
+            &[
+                ("label", "desk", 2, "2026-11-01T00:00:02.000Z"),
+                ("temperature", "desk", 1, "2026-11-01T00:00:01.000Z"),
+            ],
+        );
+        // Phone edits temperature and sends updated coordinates (include_location = true).
+        let phone_with_coords = row(
+            "a1",
+            "phone",
+            2,
+            "2026-11-01T00:00:05.000Z",
+            json!({"label": "Range", "temperature": "10 C", "latitude": 60.12, "longitude": 19.25}),
+            &[
+                ("label", "desk", 1, "2026-11-01T00:00:01.000Z"),
+                ("temperature", "phone", 2, "2026-11-01T00:00:05.000Z"),
+            ],
+        );
+        let bases = BTreeMap::from([("a1".into(), base.clone())]);
+        let preview_incl = lan_preview(
+            std::slice::from_ref(&desk),
+            &[phone_with_coords],
+            &bases,
+            &bases,
+        );
+        let commit_incl = lan_commit(&preview_incl, &BTreeMap::new()).unwrap();
+        let merged_incl = merge_private(
+            "atmosphere",
+            Some(&desk.record.body),
+            &commit_incl.writes[0].record.body,
+            true,
+        );
+        assert_eq!(merged_incl["label"], json!("Home Range"));
+        assert_eq!(merged_incl["temperature"], json!("10 C"));
+        assert_eq!(merged_incl["latitude"], json!(60.12));
+        assert_eq!(merged_incl["longitude"], json!(19.25));
+
+        // Phone sends stripped coordinates (include_location = false): local coords must survive.
+        let phone_stripped = row(
+            "a1",
+            "phone",
+            2,
+            "2026-11-01T00:00:05.000Z",
+            json!({"label": "Range", "temperature": "10 C"}),
+            &[
+                ("label", "desk", 1, "2026-11-01T00:00:01.000Z"),
+                ("temperature", "phone", 2, "2026-11-01T00:00:05.000Z"),
+            ],
+        );
+        let preview_strip = lan_preview(
+            std::slice::from_ref(&desk),
+            &[phone_stripped],
+            &bases,
+            &bases,
+        );
+        let commit_strip = lan_commit(&preview_strip, &BTreeMap::new()).unwrap();
+        let merged_strip = merge_private(
+            "atmosphere",
+            Some(&desk.record.body),
+            &commit_strip.writes[0].record.body,
+            false,
+        );
+        assert_eq!(merged_strip["latitude"], json!(59.33));
+        assert_eq!(merged_strip["longitude"], json!(18.06));
     }
 }

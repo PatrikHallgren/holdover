@@ -1231,7 +1231,14 @@ pub fn analyze_document(input: &Value, target: Option<&TargetDoc>) -> Result<Val
         if expanded.is_empty() {
             Value::Null
         } else {
-            score_value(&score_holes(&expanded, target, alternate))
+            let relative: Vec<PlaneMm> = expanded
+                .iter()
+                .map(|point| PlaneMm {
+                    x: point.x - poa.x,
+                    y: point.y - poa.y,
+                })
+                .collect();
+            score_value(&score_holes(&relative, target, alternate))
         }
     } else {
         Value::Null
@@ -1922,5 +1929,40 @@ mod tests {
         assert_eq!(blobs.len(), 1);
         assert!((blobs[0].x - 3.5).abs() < 0.1);
         assert!((blobs[0].y - 3.5).abs() < 0.1);
+    }
+
+    #[test]
+    fn analyze_document_scores_holes_relative_to_poa() {
+        let moose = target_by_id("moose").unwrap();
+        // 200x280 mm rectangle -> default POA is centre (100, 140) mm.
+        // In plane coordinates (100, 140) is 172 mm from the origin (outside the
+        // 150 mm inner 5-ring radius 75 mm), so scoring without subtracting POA
+        // would miss the 5-ring. Relative to POA, (100, 140) is dead centre (5 pts).
+        let doc = json!({
+            "calibration": {
+                "mode": "homography",
+                "width_mm": 200.0,
+                "height_mm": 280.0,
+                "image_points": [
+                    [0.0, 280.0],
+                    [200.0, 280.0],
+                    [200.0, 0.0],
+                    [0.0, 0.0],
+                ],
+            },
+            "use_rectangle_centre": true,
+            "holes": [
+                { "image": [100.0, 140.0], "count": 1 },
+                { "image": [110.0, 140.0], "count": 1 },
+            ],
+            "expected_shots": 2,
+            "distance_m": 80.0,
+            "measure": "centres",
+            "ringing": "primary",
+        });
+        let report = analyze_document(&doc, Some(&moose)).unwrap();
+        assert_eq!(report["score"]["available"], json!(true));
+        assert_eq!(report["score"]["total"], json!(10));
+        assert_eq!(report["score"]["possible"], json!(10));
     }
 }

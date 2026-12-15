@@ -371,7 +371,7 @@ impl AcceptedSync {
         // same choice on both sides.
         let preview = lan_preview(&remote.records, &local.records, &remote.bases, &local.bases);
         let commit = match lan_commit(&preview, &choices) {
-            Ok(commit) => commit,
+            Ok(commit) => commit.for_responder(&preview),
             Err(_) => {
                 send_wire(&mut tls, &WireOut::Abort { code: "unresolved" })?;
                 return Err(LanError::new("unresolved"));

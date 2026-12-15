@@ -3,7 +3,7 @@
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 
-use holdover_core::{field_values, merge_private, FieldStamp, LanCommit, Stamped};
+use holdover_core::{field_values, merge_private, FieldStamp, LanCommit, RecordStamp, Stamped};
 use holdover_lan::{
     is_tailscale, new_identity, sort_hosts, Catalog, Identity, Library, Peer, DEFAULT_PORT,
 };
@@ -249,6 +249,28 @@ impl Store {
             .conn
             .unchecked_transaction()
             .map_err(|err| err.to_string())?;
+        // Optimistic concurrency check: abort if any record touched by this
+        // commit changed locally since the preview was computed.
+        for (id, expected) in &commit.expected_local {
+            let current: Option<RecordStamp> = tx
+                .query_row(
+                    "SELECT device_id, revision, updated_at, deleted_at FROM records WHERE id = ?1",
+                    params![id],
+                    |row| {
+                        Ok(RecordStamp {
+                            device_id: row.get(0)?,
+                            revision: row.get(1)?,
+                            updated_at: row.get(2)?,
+                            deleted_at: row.get(3)?,
+                        })
+                    },
+                )
+                .optional()
+                .map_err(|err| err.to_string())?;
+            if &current != expected {
+                return Err("changed since preview".into());
+            }
+        }
         for write in &commit.writes {
             let local: Option<String> = tx
                 .query_row(

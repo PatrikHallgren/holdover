@@ -118,6 +118,7 @@ fn a_rolled_back_apply_leaves_no_new_blob() {
             fields: BTreeMap::new(),
         }],
         bases: Vec::new(),
+        expected_local: BTreeMap::new(),
     };
     assert!(store
         .lan_apply(&broken, &[(hash.clone(), bytes.to_vec())], false)
@@ -143,6 +144,7 @@ fn a_rolled_back_apply_leaves_no_new_blob() {
             fields: BTreeMap::new(),
         }],
         bases: Vec::new(),
+        expected_local: BTreeMap::new(),
     };
     store
         .lan_apply(&kept, &[(hash.clone(), bytes.to_vec())], false)
@@ -1093,4 +1095,123 @@ fn sync_in_progress_tracks_in_flight_apply_across_cancel() {
     assert!(hub.sync_in_progress());
     hub.applying.store(0, Ordering::SeqCst);
     assert!(!hub.sync_in_progress());
+}
+
+#[test]
+fn rejecting_pairing_disarms_offer_and_returns_to_listen() {
+    let _port = listen_port_lock();
+    let dir = std::env::temp_dir().join(format!(
+        "holdover-lan-reject-{}",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let desk_store = Arc::new(Mutex::new(Store::open(&dir.join("desk.db")).unwrap()));
+    let mut hub = LanHub::default();
+    hub.begin_pair(desk_store.clone(), vec!["127.0.0.1".into()], false)
+        .unwrap();
+    let offer_url = hub.status(&desk_store.lock().unwrap()).unwrap()["offer_url"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let offer = parse_offer(&offer_url).unwrap();
+    let phone = Store::open(&dir.join("phone.db")).unwrap();
+    let phone_key = phone.lan_identity().unwrap();
+    let offer_clone = offer.clone();
+    let joined = thread::spawn(move || {
+        join_pair_with(
+            &phone_key,
+            &offer_clone,
+            unix_now(),
+            Duration::from_secs(5),
+            |_| {},
+        )
+        .map_err(|err| err.code)
+    });
+    let pending = wait_view(&hub, &desk_store, |view| {
+        !view["pending_name"].as_str().unwrap_or("").is_empty()
+    });
+    assert!(!pending["pending_fingerprint"].as_str().unwrap().is_empty());
+    hub.pair_decide(false).unwrap();
+    let join_err = joined.join().unwrap().unwrap_err();
+    assert_eq!(join_err, "pair-denied");
+    let after = wait_view(&hub, &desk_store, |view| view["mode"] == "listen");
+    assert_eq!(after["offer_svg"], "");
+    assert_eq!(after["offer_url"], "");
+    assert_eq!(after["message"], "");
+    hub.stop();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn stale_preview_aborts_when_local_record_changed_before_apply() {
+    let dir = std::env::temp_dir().join(format!(
+        "holdover-lan-stale-{}",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let desk = Store::open(&dir.join("desk.db")).unwrap();
+    let saved = desk
+        .save_rifle(&json!({
+            "label": "Original",
+            "sight_height": "45 mm",
+            "twist": "1:10",
+        }))
+        .unwrap();
+    let rifle_id = saved["id"].as_str().unwrap().to_string();
+    let desk_lib = desk.lan_library().unwrap();
+
+    // Remote edits the same rifle cleanly against desk_lib.
+    let mut remote_rec = desk_lib
+        .records
+        .iter()
+        .find(|r| r.record.id == rifle_id)
+        .unwrap()
+        .clone();
+    remote_rec.record.device_id = "phone".into();
+    remote_rec.record.revision += 1;
+    remote_rec.record.updated_at = "2099-01-01T00:00:00.000Z".into();
+    remote_rec.record.body["label"] = json!("Phone Edit");
+    remote_rec.fields.insert(
+        "label".into(),
+        holdover_core::FieldStamp {
+            updated_at: "2099-01-01T00:00:00.000Z".into(),
+            device_id: "phone".into(),
+            revision: remote_rec.record.revision,
+        },
+    );
+    let base = holdover_core::SyncBase::from_record(
+        &desk_lib
+            .records
+            .iter()
+            .find(|r| r.record.id == rifle_id)
+            .unwrap()
+            .record,
+    );
+    let bases = BTreeMap::from([(rifle_id.clone(), base)]);
+    let preview = holdover_core::lan_preview(&desk_lib.records, &[remote_rec], &bases, &bases);
+    let commit = holdover_core::lan_commit(&preview, &BTreeMap::new()).unwrap();
+
+    // Before Apply, the user edits the rifle locally.
+    desk.save_rifle(&json!({
+        "id": rifle_id,
+        "label": "Newer Local Edit",
+        "sight_height": "45 mm",
+        "twist": "1:10",
+    }))
+    .unwrap();
+
+    // Applying the stale commit must abort and preserve the newer local edit.
+    let err = desk.lan_apply(&commit, &[], false).unwrap_err();
+    assert_eq!(err, "changed since preview");
+    let body = body_of(&desk, &rifle_id);
+    assert_eq!(body["label"], json!("Newer Local Edit"));
+    let _ = std::fs::remove_dir_all(&dir);
 }

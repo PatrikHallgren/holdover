@@ -4,8 +4,8 @@ use std::collections::BTreeMap;
 use std::io::Write;
 
 use holdover_core::{
-    record_value, strip_private, FieldStamp, LanChoice, LanPreview, MergeStatus, Stamped, SyncBase,
-    SyncRecord, RECORD_KINDS,
+    record_value, strip_private, FieldStamp, LanChoice, LanPreview, MergeStatus, SeenRevision,
+    Stamped, SyncBase, SyncRecord, RECORD_KINDS,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
@@ -278,6 +278,41 @@ fn parse_base(value: &Value) -> Result<SyncBase, LanError> {
             );
         }
     }
+    let mut devices = Vec::new();
+    if let Some(items) = object.get("devices").and_then(Value::as_array) {
+        for item in items {
+            if let Some(device) = item.as_str() {
+                if !device.is_empty() {
+                    devices.push(device.to_string());
+                }
+            }
+        }
+    }
+    let mut seen = Vec::new();
+    if let Some(items) = object.get("seen").and_then(Value::as_array) {
+        for item in items {
+            if let Some(obj) = item.as_object() {
+                let device_id = obj
+                    .get("device_id")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string();
+                let updated_at = obj
+                    .get("updated_at")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string();
+                if !device_id.is_empty() && !updated_at.is_empty() {
+                    seen.push(SeenRevision {
+                        device_id,
+                        revision: obj.get("revision").and_then(Value::as_i64).unwrap_or(1),
+                        updated_at,
+                        deleted: obj.get("deleted").and_then(Value::as_bool).unwrap_or(false),
+                    });
+                }
+            }
+        }
+    }
     Ok(SyncBase {
         device_id: text(object, "device_id")?,
         revision: object.get("revision").and_then(Value::as_i64).unwrap_or(1),
@@ -286,8 +321,8 @@ fn parse_base(value: &Value) -> Result<SyncBase, LanError> {
             .get("deleted")
             .and_then(Value::as_bool)
             .unwrap_or(false),
-        devices: Vec::new(),
-        seen: Vec::new(),
+        devices,
+        seen,
         fields,
     })
 }
@@ -302,6 +337,18 @@ fn bases_value(bases: &BTreeMap<String, SyncBase>) -> Value {
                 json!({"updated_at": stamp.updated_at, "device_id": stamp.device_id, "revision": stamp.revision}),
             );
         }
+        let seen: Vec<Value> = base
+            .seen
+            .iter()
+            .map(|entry| {
+                json!({
+                    "device_id": entry.device_id,
+                    "revision": entry.revision,
+                    "updated_at": entry.updated_at,
+                    "deleted": entry.deleted,
+                })
+            })
+            .collect();
         map.insert(
             id.clone(),
             json!({
@@ -309,6 +356,8 @@ fn bases_value(bases: &BTreeMap<String, SyncBase>) -> Value {
                 "revision": base.revision,
                 "updated_at": base.updated_at,
                 "deleted": base.deleted,
+                "devices": base.devices,
+                "seen": seen,
                 "fields": Value::Object(fields),
             }),
         );
