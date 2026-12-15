@@ -41,7 +41,7 @@ pub use groups::{
 };
 pub use lanmerge::{
     append_only_kind, body_from_fields, field_values, lan_commit, lan_preview, LanChoice,
-    LanCommit, LanConflict, LanPreview, LanRow, Side, Stamped, LAN_SCHEMA,
+    LanCommit, LanConflict, LanPreview, LanRow, RecordStamp, Side, Stamped, LAN_SCHEMA,
 };
 pub use pdf::{
     render_card_pdf, render_target_pdf, round_pt, CardSheet, PrintedTarget, TargetPath, TargetPrint,
