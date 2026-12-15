@@ -147,6 +147,18 @@ impl PreparedDrag {
                 })
             }
             DragSpec::Custom { points } => {
+                for &(mach, cd) in points {
+                    if !(mach.is_finite() && mach >= 0.0) {
+                        return Err(Error::Invalid(
+                            "custom drag Mach knots must be finite and non-negative",
+                        ));
+                    }
+                    if !(cd.is_finite() && cd >= 0.0) {
+                        return Err(Error::Invalid(
+                            "custom drag Cd values must be finite and non-negative",
+                        ));
+                    }
+                }
                 let spline = Spline::new(
                     points.iter().map(|p| p.0).collect(),
                     points.iter().map(|p| p.1).collect(),
@@ -342,5 +354,24 @@ mod tests {
             }],
         };
         assert!(PreparedDrag::prepare(&spec, 0.01, 0.0078).is_err());
+    }
+
+    #[test]
+    fn custom_drag_rejects_negative_or_non_finite_knots() {
+        let cases = [
+            vec![(-0.1, 0.2), (1.0, 0.3)],
+            vec![(0.0, -0.1), (1.0, 0.3)],
+            vec![(f64::NAN, 0.2), (1.0, 0.3)],
+            vec![(0.0, f64::INFINITY), (1.0, 0.3)],
+            vec![(0.0, 0.2), (f64::INFINITY, 0.3)],
+        ];
+        for points in cases {
+            let spec = DragSpec::Custom { points };
+            assert!(PreparedDrag::prepare(&spec, 0.01, 0.0078).is_err());
+        }
+        let valid = DragSpec::Custom {
+            points: vec![(0.0, 0.2), (1.0, 0.4), (2.0, 0.3)],
+        };
+        assert!(PreparedDrag::prepare(&valid, 0.01, 0.0078).is_ok());
     }
 }

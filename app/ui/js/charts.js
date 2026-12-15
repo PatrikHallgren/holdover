@@ -303,15 +303,19 @@ export function faceSvg(spec, opts, deps) {
     const cell = Number(spec.cell_cm);
     const w = Number(spec.width_cm) / 2;
     const h = Number(spec.height_cm) / 2;
-    for (let x = -w; x <= w + 1e-6; x += cell) {
-      const [x1, y1] = px(x, -h);
-      const [x2, y2] = px(x, h);
-      body += `<line stroke="var(--border)" stroke-width="1" x1="${x1.toFixed(1)}" y1="${y1.toFixed(1)}" x2="${x2.toFixed(1)}" y2="${y2.toFixed(1)}" />`;
-    }
-    for (let y = -h; y <= h + 1e-6; y += cell) {
-      const [x1, y1] = px(-w, y);
-      const [x2, y2] = px(w, y);
-      body += `<line stroke="var(--border)" stroke-width="1" x1="${x1.toFixed(1)}" y1="${y1.toFixed(1)}" x2="${x2.toFixed(1)}" y2="${y2.toFixed(1)}" />`;
+    if (Number.isFinite(cell) && cell > 0 && Number.isFinite(w) && w > 0 && Number.isFinite(h) && h > 0) {
+      let count = 0;
+      for (let x = -w; x <= w + 1e-6 && count < 200; x += cell, count += 1) {
+        const [x1, y1] = px(x, -h);
+        const [x2, y2] = px(x, h);
+        body += `<line stroke="var(--border)" stroke-width="1" x1="${x1.toFixed(1)}" y1="${y1.toFixed(1)}" x2="${x2.toFixed(1)}" y2="${y2.toFixed(1)}" />`;
+      }
+      count = 0;
+      for (let y = -h; y <= h + 1e-6 && count < 200; y += cell, count += 1) {
+        const [x1, y1] = px(-w, y);
+        const [x2, y2] = px(w, y);
+        body += `<line stroke="var(--border)" stroke-width="1" x1="${x1.toFixed(1)}" y1="${y1.toFixed(1)}" x2="${x2.toFixed(1)}" y2="${y2.toFixed(1)}" />`;
+      }
     }
   }
   paths.forEach((path) => {

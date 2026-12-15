@@ -26,9 +26,20 @@ fn command_params(rust: &str) -> Result<BTreeMap<String, Vec<String>>, String> {
     let mut commands = BTreeMap::new();
     let mut rest = rust;
     let mut offset = 0usize;
-    while let Some(rel) = rest.find("#[tauri::command]") {
+    while let Some(rel) = rest.find("#[tauri::command") {
         let abs = offset + rel;
-        let after = &rust[abs + "#[tauri::command]".len()..];
+        let attr_after = &rust[abs + "#[tauri::command".len()..];
+        let next_char = attr_after.chars().next();
+        if !next_char.is_some_and(|c| c == ']' || c == '(' || c.is_whitespace()) {
+            offset = abs + "#[tauri::command".len();
+            rest = &rust[offset..];
+            continue;
+        }
+        let close_bracket = attr_after
+            .find(']')
+            .ok_or_else(|| format!("unclosed #[tauri::command attribute near byte {abs}"))?;
+        let after_attr_pos = abs + "#[tauri::command".len() + close_bracket + 1;
+        let after = &rust[after_attr_pos..];
         let fn_rel = after
             .find("fn ")
             .ok_or_else(|| format!("command attribute without fn near byte {abs}"))?;
@@ -44,7 +55,7 @@ fn command_params(rust: &str) -> Result<BTreeMap<String, Vec<String>>, String> {
         if name.is_empty() {
             return Err(format!("unnamed command near byte {abs}"));
         }
-        let params_start = abs + "#[tauri::command]".len() + fn_rel + 3 + paren;
+        let params_start = after_attr_pos + fn_rel + 3 + paren;
         let params_end = matching_rust_paren(rust, params_start)?;
         let params = param_names(&rust[params_start + 1..params_end]);
         commands.insert(name.to_string(), params);
@@ -998,5 +1009,33 @@ mod tests {
         let js = "·call(\"solve\", { body })";
         let idx = js.find("call").unwrap();
         assert!(super::at_word(js, idx, "call"));
+    }
+
+    #[test]
+    fn tauri_command_with_arguments_is_parsed() {
+        let rust = r#"
+            #[tauri::command(async)]
+            async fn fetch_weather(state: tauri::State<'_, AppState>, place_name: String) {}
+            #[tauri::command(rename_all = "camelCase")]
+            fn export_bundle(state: tauri::State<'_, AppState>, include_location: Option<bool>) {}
+        "#;
+        let commands = command_params(rust).unwrap();
+        assert_eq!(
+            commands.get("fetch_weather").map(Vec::as_slice),
+            Some(["place_name".to_string()].as_slice())
+        );
+        assert_eq!(
+            commands.get("export_bundle").map(Vec::as_slice),
+            Some(["include_location".to_string()].as_slice())
+        );
+        check_sources(
+            rust,
+            r#"
+                call("fetch_weather", { placeName: "Home" });
+                call("export_bundle", { includeLocation: true });
+            "#,
+        )
+        .unwrap();
+        assert!(check_sources(rust, r#"call("fetch_weather", { place_name: "Home" });"#).is_err());
     }
 }

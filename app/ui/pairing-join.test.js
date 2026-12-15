@@ -73,7 +73,7 @@ function chromeBin() {
     const found = spawnSync(bin, ["--version"], { encoding: "utf8" });
     if (found.status === 0) return bin;
   }
-  assert.fail("chrome is required to drive the pairing controls");
+  return null;
 }
 
 function page() {
@@ -100,6 +100,7 @@ function page() {
     let lanInclude = false;
     let lanChoices = {};
     let lanTimer = 1;
+    let lanSeq = 0;
     let selectedId = "";
     const sent = [];
     const jobs = [];
@@ -248,11 +249,16 @@ function render(html) {
   const scriptAt = html.indexOf(scriptMark);
   assert.ok(scriptAt > 0, "page script missing");
   const script = html.slice(scriptAt + "<script>".length, html.lastIndexOf("</script>"));
-  const scriptFile = path.join(os.tmpdir(), "holdover-join-script.js");
-  fs.writeFileSync(scriptFile, script);
-  const check = spawnSync(process.execPath, ["--check", scriptFile], { encoding: "utf8" });
-  if (check.status !== 0) assert.fail(check.stderr || check.stdout);
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "holdover-join-"));
+  const scriptFile = path.join(dir, "script.js");
+  try {
+    fs.writeFileSync(scriptFile, script);
+    const check = spawnSync(process.execPath, ["--check", scriptFile], { encoding: "utf8" });
+    if (check.status !== 0) assert.fail(check.stderr || check.stdout);
+  } catch (error) {
+    fs.rmSync(dir, { recursive: true, force: true });
+    throw error;
+  }
   const file = path.join(dir, "page.html");
   fs.writeFileSync(file, html);
   const args = [
@@ -336,7 +342,11 @@ test("forget asks before it deletes a paired device", () => {
   assert.match(ftl, /lan-forget-confirm = Forget \{\s*\$name\s*\}\?/);
 });
 
-test("pairing and photograph controls change the screen and keep the result", { timeout: 180000 }, async () => {
+test("pairing and photograph controls change the screen and keep the result", { timeout: 180000 }, async (t) => {
+  if (!chromeBin()) {
+    t.skip("chrome not installed");
+    return;
+  }
   const report = await render(page());
   if (!report.reaching) assert.fail(JSON.stringify(report).slice(0, 2000));
   assert.equal(report.reaching.joined, FIXTURE);

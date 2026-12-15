@@ -74,7 +74,7 @@ function chromeBin() {
     const found = spawnSync(bin, ["--version"], { encoding: "utf8" });
     if (found.status === 0) return bin;
   }
-  assert.fail("chrome is required to drive the sync controls");
+  return null;
 }
 
 const hub = {
@@ -114,6 +114,7 @@ function page() {
     let lanInclude = false;
     let lanChoices = {};
     let lanTimer = 1;
+    let lanSeq = 0;
     let selectedId = "";
     const sent = [];
     const jobs = [];
@@ -211,11 +212,16 @@ function render(html) {
   const scriptAt = html.indexOf(scriptMark);
   assert.ok(scriptAt > 0, "page script missing");
   const script = html.slice(scriptAt + "<script>".length, html.lastIndexOf("</script>"));
-  const scriptFile = path.join(os.tmpdir(), "holdover-sync-script.js");
-  fs.writeFileSync(scriptFile, script);
-  const check = spawnSync(process.execPath, ["--check", scriptFile], { encoding: "utf8" });
-  if (check.status !== 0) assert.fail(check.stderr || check.stdout);
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "holdover-sync-"));
+  const scriptFile = path.join(dir, "script.js");
+  try {
+    fs.writeFileSync(scriptFile, script);
+    const check = spawnSync(process.execPath, ["--check", scriptFile], { encoding: "utf8" });
+    if (check.status !== 0) assert.fail(check.stderr || check.stdout);
+  } catch (error) {
+    fs.rmSync(dir, { recursive: true, force: true });
+    throw error;
+  }
   const file = path.join(dir, "page.html");
   fs.writeFileSync(file, html);
   const args = [
@@ -295,7 +301,11 @@ test("sync status strings name the port, the miss, and an empty search", () => {
   assert.match(bridge, /NsdManager/);
 });
 
-test("sync now dials port 43720 and the error stays on screen", { timeout: 180000 }, async () => {
+test("sync now dials port 43720 and the error stays on screen", { timeout: 180000 }, async (t) => {
+  if (!chromeBin()) {
+    t.skip("chrome not installed");
+    return;
+  }
   const report = await render(page());
   if (!report.shown) assert.fail(JSON.stringify(report).slice(0, 2000));
   assert.match(report.shown.text, /Sync ready over Tailscale at Oneplus13\/100\.64\.0\.1:43720/);

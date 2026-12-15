@@ -450,19 +450,33 @@ pub fn repeat_reticle(reticle: &Reticle, dx: f64, dy: f64, copies: u32) -> Resul
     if !(dx.is_finite() && dy.is_finite()) {
         return Err(Error::Invalid("repeat offset must be finite"));
     }
-    let mut copy = reticle.clone();
-    let base = reticle.elements.clone();
-    copy.elements.clear();
+    let total = reticle
+        .elements
+        .len()
+        .checked_mul(copies as usize)
+        .ok_or(Error::Invalid("a reticle has too many marks"))?;
+    if total > 4000 {
+        return Err(Error::Invalid("a reticle has too many marks"));
+    }
+    let mut elements = Vec::with_capacity(total);
     for index in 0..copies {
         let ox = dx * f64::from(index);
         let oy = dy * f64::from(index);
-        for mark in &base {
-            copy.elements.push(translate(mark, ox, oy));
+        if !(ox.is_finite() && oy.is_finite()) {
+            return Err(Error::Invalid("repeat offset overflows finite coordinates"));
+        }
+        for mark in &reticle.elements {
+            let translated = translate(mark, ox, oy);
+            if !mark_finite(&translated) {
+                return Err(Error::Invalid(
+                    "a reticle mark has a non-numeric coordinate",
+                ));
+            }
+            elements.push(translated);
         }
     }
-    if copy.elements.len() > 4000 {
-        return Err(Error::Invalid("a reticle has too many marks"));
-    }
+    let mut copy = reticle.clone();
+    copy.elements = elements;
     Ok(copy)
 }
 
@@ -842,5 +856,24 @@ mod tests {
         assert_eq!(repeated.elements.len(), 3);
         assert!((snap_value(1.24, 0.5) - 1.0).abs() < 1e-12);
         assert!((snap_value(1.26, 0.5) - 1.5).abs() < 1e-12);
+    }
+
+    #[test]
+    fn repeat_reticle_validates_offsets_overflow_and_element_cap() {
+        let dot = generic_by_id("generic-dot").unwrap();
+        assert!(repeat_reticle(&dot, f64::NAN, 0.0, 2).is_err());
+        assert!(repeat_reticle(&dot, 0.0, f64::INFINITY, 2).is_err());
+        assert!(repeat_reticle(&dot, f64::MAX, 0.0, 3).is_err());
+
+        let mut big = dot.clone();
+        big.elements = vec![
+            Mark::Dot {
+                x: 0.0,
+                y: 0.0,
+                diameter: 0.1,
+            };
+            1001
+        ];
+        assert!(repeat_reticle(&big, 1.0, 0.0, 4).is_err());
     }
 }

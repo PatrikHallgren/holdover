@@ -1,8 +1,11 @@
+use std::collections::HashSet;
+
+use holdover_core::field_values;
 use rusqlite::params;
 use serde_json::{json, Value};
 
 use super::quantity::now_iso;
-use super::settings::{apply_settings, apply_weather_meta};
+use super::settings::{apply_settings, apply_weather_meta, validate_settings};
 use super::Store;
 
 impl Store {
@@ -166,9 +169,10 @@ impl Store {
     }
 
     fn import_preview(&self, doc: &Value, policy: &str) -> Result<Value, String> {
+        let live_ids: HashSet<String> = self.live_ids()?.into_iter().collect();
         let mut counts = crate::library::empty_counts();
         let mut duplicates = Vec::new();
-        let mut incoming = Vec::new();
+        let mut incoming = HashSet::new();
         for (key, kind) in crate::library::RECORD_SECTIONS {
             let items = doc
                 .get(*key)
@@ -184,8 +188,8 @@ impl Store {
                     .and_then(|v| v.as_str())
                     .unwrap_or("")
                     .to_string();
-                incoming.push(id.clone());
-                let live = self.record_is_live(&id)?;
+                let live = live_ids.contains(&id);
+                incoming.insert(id.clone());
                 if live && item.get("deleted_at").and_then(|v| v.as_str()).is_none() {
                     duplicates.push(json!({
                         "kind": kind,
@@ -195,10 +199,9 @@ impl Store {
                 }
             }
         }
-        let local_only = self
-            .live_ids()?
-            .into_iter()
-            .filter(|id| !incoming.contains(id))
+        let local_only = live_ids
+            .iter()
+            .filter(|id| !incoming.contains(id.as_str()))
             .count();
         Ok(json!({
             "written": false,
@@ -246,15 +249,20 @@ impl Store {
                     let id = item.get("id").and_then(|v| v.as_str()).unwrap_or("");
                     tx.execute("DELETE FROM records WHERE id = ?1", params![id])
                         .map_err(|err| err.to_string())?;
+                    tx.execute("DELETE FROM field_rev WHERE record_id = ?1", params![id])
+                        .map_err(|err| err.to_string())?;
+                    tx.execute("DELETE FROM sync_base WHERE id = ?1", params![id])
+                        .map_err(|err| err.to_string())?;
                 }
                 insert_raw(&tx, kind, item, &local_device)?;
                 written += 1;
             }
         }
-        if let Some(settings) = doc.get("settings") {
+        if let Some(settings) = doc.get("settings").filter(|v| !v.is_null()) {
             if abort_after == Some(written) {
                 return Err("aborted".into());
             }
+            validate_settings(&tx, settings)?;
             apply_settings(&tx, settings)?;
             apply_weather_meta(&tx, settings)?;
         }
@@ -341,6 +349,15 @@ fn insert_raw(
         "INSERT INTO records (id, kind, created_at, updated_at, revision, deleted_at, device_id, body)
          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
         params![id, kind, created, updated, revision, deleted_at, record_device, body.to_string()],
-    ).map_err(|err| err.to_string())?;
+    )
+    .map_err(|err| err.to_string())?;
+    for field in field_values(&body).keys() {
+        tx.execute(
+            "INSERT INTO field_rev (record_id, field, updated_at, device_id, revision)
+             VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![id, field, updated, record_device, revision],
+        )
+        .map_err(|err| err.to_string())?;
+    }
     Ok(())
 }

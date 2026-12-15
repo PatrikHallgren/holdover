@@ -260,11 +260,38 @@ fn push_row(out: &mut String, cells: &[&str]) {
     out.push('\n');
 }
 
+fn needs_formula_guard(cell: &str) -> bool {
+    let Some(first) = cell.as_bytes().first() else {
+        return false;
+    };
+    if !matches!(first, b'=' | b'+' | b'-' | b'@') {
+        return false;
+    }
+    if matches!(first, b'+' | b'-') && cell.parse::<f64>().is_ok_and(|n| n.is_finite()) {
+        return false;
+    }
+    true
+}
+
+fn strip_formula_guard(cell: String) -> String {
+    if let Some(rest) = cell.strip_prefix('\'') {
+        if needs_formula_guard(rest) {
+            return rest.to_string();
+        }
+    }
+    cell
+}
+
 fn escape_cell(cell: &str) -> String {
-    if cell.contains([',', '"', '\n', '\r']) {
-        format!("\"{}\"", cell.replace('"', "\"\""))
+    let safe = if needs_formula_guard(cell) {
+        format!("'{cell}")
     } else {
         cell.to_string()
+    };
+    if safe.contains([',', '"', '\n', '\r']) {
+        format!("\"{}\"", safe.replace('"', "\"\""))
+    } else {
+        safe
     }
 }
 
@@ -290,9 +317,9 @@ fn parse_csv(text: &str) -> Result<Vec<Vec<String>>, String> {
         }
         match ch {
             '"' if cell.is_empty() => quoted = true,
-            ',' => row.push(std::mem::take(&mut cell)),
+            ',' => row.push(strip_formula_guard(std::mem::take(&mut cell))),
             '\n' => {
-                row.push(std::mem::take(&mut cell));
+                row.push(strip_formula_guard(std::mem::take(&mut cell)));
                 rows.push(std::mem::take(&mut row));
             }
             '\r' => {}
@@ -303,7 +330,7 @@ fn parse_csv(text: &str) -> Result<Vec<Vec<String>>, String> {
         return Err("bad-row".into());
     }
     if !cell.is_empty() || !row.is_empty() {
-        row.push(cell);
+        row.push(strip_formula_guard(cell));
         rows.push(row);
     }
     Ok(rows)
@@ -386,5 +413,28 @@ mod tests {
             "device_id": "device-a"
         }]);
         assert_eq!(validate_document(&doc).unwrap_err(), "duplicate:rifle-1");
+    }
+
+    #[test]
+    fn csv_neutralizes_formula_cells_and_round_trips_losslessly() {
+        assert_eq!(escape_cell("=SUM(A1)"), "'=SUM(A1)");
+        assert_eq!(escape_cell("+1+1"), "'+1+1");
+        assert_eq!(escape_cell("-cmd|calc"), "'-cmd|calc");
+        assert_eq!(escape_cell("@SUM(1,2)"), "\"'@SUM(1,2)\"");
+        assert_eq!(escape_cell("-12.5"), "-12.5");
+        assert_eq!(escape_cell("+3.2"), "+3.2");
+
+        let mut doc = sample();
+        doc["device_id"] = json!("=CMD|'/C calc'!A0");
+        doc["rifles"][0]["id"] = json!("+rifle-1");
+        doc["rifles"][0]["device_id"] = json!("@device-a");
+        let csv = document_to_csv(&doc).unwrap();
+        assert!(csv.contains("'=CMD|'/C calc'!A0"), "{csv}");
+        assert!(csv.contains("'+rifle-1"), "{csv}");
+        assert!(csv.contains("'@device-a"), "{csv}");
+        let again = csv_to_document(&csv).unwrap();
+        assert_eq!(again["device_id"], "=CMD|'/C calc'!A0");
+        assert_eq!(again["rifles"][0]["id"], "+rifle-1");
+        assert_eq!(again["rifles"][0]["device_id"], "@device-a");
     }
 }

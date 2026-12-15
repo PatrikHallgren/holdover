@@ -1,5 +1,5 @@
 use super::blobs::MAX_BASE64_INPUT_BYTES;
-use super::quantity::civil_from_days;
+use super::quantity::{civil_from_days, quantity_text};
 use super::*;
 
 fn temp_store() -> Store {
@@ -635,6 +635,172 @@ fn decode_base64_rejects_oversized_and_uses_generic_error() {
         decode_base64(&huge).unwrap_err(),
         "the base64 data is too large"
     );
+}
+
+#[test]
+fn merge_import_clears_stale_sync_metadata_and_repopulates_field_rev() {
+    let store = temp_store();
+    let local = store.save_rifle(&rifle_body("Stay", "")).unwrap();
+    let shared = store.save_rifle(&rifle_body("Old", "")).unwrap();
+    let local_id = local["id"].as_str().unwrap().to_string();
+    let shared_id = shared["id"].as_str().unwrap().to_string();
+
+    for id in [&local_id, &shared_id] {
+        store
+            .conn
+            .execute(
+                "INSERT INTO sync_base (id, device_id, revision, updated_at, deleted, suppress)
+                 VALUES (?1, 'dev-old', 1, '2026-01-01T00:00:00Z', 0, '')",
+                params![id],
+            )
+            .unwrap();
+    }
+    store
+        .conn
+        .execute(
+            "INSERT INTO field_rev (record_id, field, updated_at, device_id, revision)
+             VALUES (?1, 'stale_field', '2026-01-01T00:00:00Z', 'dev-old', 1)",
+            params![&shared_id],
+        )
+        .unwrap();
+
+    let mut doc = store.export_library().unwrap();
+    doc["rifles"]
+        .as_array_mut()
+        .unwrap()
+        .retain(|item| item["id"] == shared["id"]);
+    doc["rifles"][0]["label"] = json!("Merged");
+    doc["rifles"][0]["revision"] = json!(5);
+    doc["rifles"][0]["device_id"] = json!("dev-remote");
+    doc["rifles"][0]["updated_at"] = json!("2026-10-22T00:00:00Z");
+
+    store.import_prepared(&doc, true, "merge", None).unwrap();
+
+    let shared_base: i64 = store
+        .conn
+        .query_row(
+            "SELECT COUNT(*) FROM sync_base WHERE id = ?1",
+            params![&shared_id],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(shared_base, 0, "replaced record must clear sync_base");
+
+    let local_base: i64 = store
+        .conn
+        .query_row(
+            "SELECT COUNT(*) FROM sync_base WHERE id = ?1",
+            params![&local_id],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(local_base, 1, "local-only record must keep sync_base");
+
+    let stale_field: i64 = store
+        .conn
+        .query_row(
+            "SELECT COUNT(*) FROM field_rev WHERE record_id = ?1 AND field = 'stale_field'",
+            params![&shared_id],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(stale_field, 0, "stale field_rev must be cleared");
+
+    let label_rev: (String, i64) = store
+        .conn
+        .query_row(
+            "SELECT device_id, revision FROM field_rev WHERE record_id = ?1 AND field = 'label'",
+            params![&shared_id],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!(label_rev, ("dev-remote".to_string(), 5));
+}
+
+#[test]
+fn partial_set_preferences_preserves_omitted_fields() {
+    let store = temp_store();
+    store
+        .set_preferences(&json!({
+            "preset": "us",
+            "appearance": "dark",
+            "large_text": true,
+            "reduced_motion": true,
+            "card_pinned": true,
+            "angular": "IPHY"
+        }))
+        .unwrap();
+    store
+        .set_preferences(&json!({ "appearance": "light" }))
+        .unwrap();
+    let settings = store.settings_json().unwrap();
+    assert_eq!(settings["preset"], "us");
+    assert_eq!(settings["appearance"], "light");
+    assert_eq!(settings["large_text"], true);
+    assert_eq!(settings["reduced_motion"], true);
+    assert_eq!(settings["card_pinned"], true);
+    assert_eq!(settings["angular"], "IPHY");
+    assert_eq!(store.units().unwrap().length, "yd");
+}
+
+#[test]
+fn settings_validation_rejects_invalid_values_across_preferences_solve_and_import() {
+    let store = temp_store();
+    assert!(store
+        .set_preferences(&json!({ "angular": "furlongs" }))
+        .is_err());
+    assert!(store
+        .set_preferences(&json!({
+            "preset": "custom",
+            "units": { "length": "furlong" }
+        }))
+        .is_err());
+    assert!(store
+        .set_preferences(&json!({ "range_step": "0 m" }))
+        .is_err());
+    assert!(store
+        .set_preferences(&json!({ "range_step": "-10 m" }))
+        .is_err());
+    assert!(store
+        .set_preferences(&json!({ "wind_step": "-1 mps" }))
+        .is_err());
+    assert!(store
+        .set_preferences(&json!({ "active_profile_id": "missing-profile" }))
+        .is_err());
+
+    assert!(store
+        .remember_solve(&json!({ "angular": "bogus" }))
+        .is_err());
+    assert!(store
+        .remember_solve(&json!({ "range_step": "0 m" }))
+        .is_err());
+    assert!(store
+        .remember_solve(&json!({ "wind_step": "-2 mps" }))
+        .is_err());
+    assert!(store
+        .remember_solve(&json!({ "wind_direction": "not-a-direction" }))
+        .is_err());
+    assert!(store
+        .remember_solve(&json!({ "profile_id": "missing-profile" }))
+        .is_err());
+
+    let mut bad_import = store.export_library().unwrap();
+    bad_import["settings"]["preset"] = json!("imperial-bogus");
+    assert!(store.import_library(&bad_import, true).is_err());
+
+    let mut bad_coords = store.export_library().unwrap();
+    bad_coords["settings"]["weather_latitude"] = json!(120.0);
+    assert!(store.import_library(&bad_coords, true).is_err());
+
+    let mut bad_profile = store.export_library().unwrap();
+    bad_profile["settings"]["active_profile_id"] = json!("nonexistent");
+    assert!(store.import_library(&bad_profile, true).is_err());
+}
+
+#[test]
+fn quantity_text_drops_unknown_unit_label() {
+    assert_eq!(quantity_text(500.0, "m"), "500 m");
+    assert_eq!(quantity_text(500.0, "furlong"), "500");
 }
 
 fn base64_std(bytes: &[u8]) -> String {

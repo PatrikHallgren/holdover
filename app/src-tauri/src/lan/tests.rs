@@ -1215,3 +1215,85 @@ fn stale_preview_aborts_when_local_record_changed_before_apply() {
     assert_eq!(body["label"], json!("Newer Local Edit"));
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn arc_catalog_uses_core_lan_schema() {
+    use holdover_lan::Catalog;
+
+    let dir = std::env::temp_dir().join(format!(
+        "holdover-lan-schema-{}",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let store = Arc::new(Mutex::new(Store::open(&dir.join("lib.db")).unwrap()));
+    let catalog = super::store::ArcCatalog::new(store).unwrap();
+    assert_eq!(catalog.schema(), holdover_core::LAN_SCHEMA);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn sync_yield_clears_reaching_without_fatal_error() {
+    use std::sync::atomic::AtomicU64;
+
+    let dir = std::env::temp_dir().join(format!(
+        "holdover-lan-yield-{}",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    // Remote has a smaller device_id ("000-remote") and is also dialing, so it
+    // will reply with `sync-yield` to our outbound dial.
+    let local_store = Arc::new(Mutex::new(Store::open(&dir.join("local.db")).unwrap()));
+    local_store
+        .lock()
+        .unwrap()
+        .set_meta("device_id", "zzz-local")
+        .unwrap();
+    let local_id = local_store.lock().unwrap().lan_identity().unwrap();
+
+    let remote_store = Arc::new(Mutex::new(Store::open(&dir.join("remote.db")).unwrap()));
+    remote_store
+        .lock()
+        .unwrap()
+        .set_meta("device_id", "000-remote")
+        .unwrap();
+    let remote_id = remote_store.lock().unwrap().lan_identity().unwrap();
+
+    let mut listener = SyncListener::bind(remote_id.clone(), vec![local_id.spki]).unwrap();
+    let port = listener.port;
+    let remote_store_srv = remote_store.clone();
+    let server = thread::spawn(move || {
+        let accepted = listener.accept_sync(Duration::from_secs(5)).unwrap();
+        let mut catalog = super::store::ArcCatalog::new(remote_store_srv).unwrap();
+        let dialing = AtomicU64::new(1);
+        let serving = AtomicUsize::new(0);
+        accepted.serve(&mut catalog, &dialing, &serving, |_| {})
+    });
+
+    let mut hub = LanHub::default();
+    let addr = format!("127.0.0.1:{port}").parse().unwrap();
+    hub.begin_sync_for_test(
+        local_store.clone(),
+        addr,
+        remote_id.spki,
+        &remote_id.spki_hex,
+        Duration::from_secs(5),
+    );
+
+    let srv_err = server.join().unwrap().unwrap_err();
+    assert_eq!(srv_err.code, "sync-yield");
+
+    let view = wait_view(&hub, &local_store, |v| v["message"] != "sync-reaching");
+    assert_eq!(view["code"], "");
+    assert_eq!(view["message"], "");
+    hub.stop();
+    let _ = std::fs::remove_dir_all(&dir);
+}

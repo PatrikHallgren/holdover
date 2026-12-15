@@ -72,7 +72,7 @@ function chromeBin() {
     const found = spawnSync(bin, ["--version"], { encoding: "utf8" });
     if (found.status === 0) return bin;
   }
-  assert.fail("chrome is required to measure the sync preview");
+  return null;
 }
 
 function hub(rows) {
@@ -249,11 +249,16 @@ function render(html, width, height) {
   const scriptAt = html.indexOf(scriptMark);
   assert.ok(scriptAt > 0, "page script missing");
   const script = html.slice(scriptAt + "<script>".length, html.lastIndexOf("</script>"));
-  const scriptFile = path.join(os.tmpdir(), `holdover-preview-script-${width}.js`);
-  fs.writeFileSync(scriptFile, script);
-  const check = spawnSync(process.execPath, ["--check", scriptFile], { encoding: "utf8" });
-  if (check.status !== 0) assert.fail(check.stderr || check.stdout);
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "holdover-preview-"));
+  const scriptFile = path.join(dir, `script-${width}.js`);
+  try {
+    fs.writeFileSync(scriptFile, script);
+    const check = spawnSync(process.execPath, ["--check", scriptFile], { encoding: "utf8" });
+    if (check.status !== 0) assert.fail(check.stderr || check.stdout);
+  } catch (error) {
+    fs.rmSync(dir, { recursive: true, force: true });
+    throw error;
+  }
   const file = path.join(dir, "page.html");
   fs.writeFileSync(file, html);
   const args = [
@@ -327,7 +332,11 @@ test("the preview action bar is outside the scrolling list", () => {
   assert.ok(actionsAt > bodyAt, frame);
 });
 
-test("apply sync stays on a phone screen for an empty preview and a conflict", { timeout: 180000 }, async () => {
+test("apply sync stays on a phone screen for an empty preview and a conflict", { timeout: 180000 }, async (t) => {
+  if (!chromeBin()) {
+    t.skip("chrome not installed");
+    return;
+  }
   const phone = { width: 360, height: 792 };
   const empty = await render(page([]), phone.width, phone.height);
   if (empty.message) assert.fail(JSON.stringify(empty));
@@ -353,7 +362,11 @@ test("apply sync stays on a phone screen for an empty preview and a conflict", {
   assert.ok(desktop.mainLeft > desktop.railLeft, JSON.stringify({ rail: desktop.railLeft, main: desktop.mainLeft }));
 });
 
-test("sync now stays on a phone screen before a sync and after apply", { timeout: 180000 }, async () => {
+test("sync now stays on a phone screen before a sync and after apply", { timeout: 180000 }, async (t) => {
+  if (!chromeBin()) {
+    t.skip("chrome not installed");
+    return;
+  }
   const phone = { width: 360, height: 792 };
   const view = await render(pairedPage(), phone.width, phone.height);
   if (view.message) assert.fail(JSON.stringify(view));

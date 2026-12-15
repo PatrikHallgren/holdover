@@ -38,78 +38,74 @@ impl Store {
     }
 
     pub fn set_preferences(&self, body: &Value) -> Result<(), String> {
-        let preset = body
+        validate_settings(&self.conn, body)?;
+        let current = self.settings_json()?;
+        let current_preset = current
             .get("preset")
             .and_then(|v| v.as_str())
             .unwrap_or("metric");
-        if !matches!(preset, "metric" | "us" | "custom") {
-            return Err("preset must be metric, us, or custom".into());
-        }
-        let custom = body.get("units").cloned().unwrap_or(json!({}));
-        let mut units = UnitSet::resolved(preset, &custom);
+        let preset_given = body.get("preset").and_then(|v| v.as_str());
+        let preset = preset_given.unwrap_or(current_preset);
+        let mut units = if preset == "custom" {
+            let mut merged = current
+                .get("units")
+                .and_then(|v| v.as_object())
+                .cloned()
+                .unwrap_or_default();
+            if let Some(incoming) = body.get("units").and_then(|v| v.as_object()) {
+                for (key, val) in incoming {
+                    merged.insert(key.clone(), val.clone());
+                }
+            }
+            UnitSet::resolved("custom", &Value::Object(merged))
+        } else if preset_given.is_some() {
+            UnitSet::resolved(preset, &json!({}))
+        } else {
+            self.units()?
+        };
         if let Some(angular) = body.get("angular").and_then(|v| v.as_str()) {
             units.angular = angular.to_string();
         }
-        let appearance = body
+        let current_appearance = current
             .get("appearance")
             .and_then(|v| v.as_str())
             .unwrap_or("follow");
-        if !matches!(appearance, "follow" | "light" | "dark") {
-            return Err("appearance must be follow, light, or dark".into());
-        }
+        let appearance = body
+            .get("appearance")
+            .and_then(|v| v.as_str())
+            .unwrap_or(current_appearance);
+        let large_text = bool_or(body, "large_text", bool_or(&current, "large_text", false));
+        let reduced_motion = bool_or(
+            body,
+            "reduced_motion",
+            bool_or(&current, "reduced_motion", false),
+        );
+        let card_pinned = bool_or(body, "card_pinned", bool_or(&current, "card_pinned", false));
         let paper = body.get("paper").and_then(|value| value.as_str());
-        if let Some(paper) = paper {
-            if card_page(paper).is_none() {
-                return Err(format!("unknown card size {paper}"));
-            }
-        }
-        let range_step = match body.get("range_step").and_then(|value| value.as_str()) {
-            Some(step) => {
-                let step = step.trim();
-                if step.is_empty() {
-                    return Err("range step is empty".into());
-                }
-                Some(step)
-            }
-            None => None,
-        };
-        let wind_step = match body.get("wind_step").and_then(|value| value.as_str()) {
-            Some(step) => {
-                let step = step.trim();
-                if step.is_empty() {
-                    return Err("wind step is empty".into());
-                }
-                Some(step)
-            }
-            None => None,
-        };
-        if body.get("weather_latitude").is_some()
-            && parse_coord(&coord_text(body, "weather_latitude"), -90.0, 90.0).is_err()
-        {
-            return Err("place-latitude".into());
-        }
-        if body.get("weather_longitude").is_some()
-            && parse_coord(&coord_text(body, "weather_longitude"), -180.0, 180.0).is_err()
-        {
-            return Err("place-longitude".into());
-        }
-        if body.get("weather_stale_minutes").is_some() {
-            let _ = stale_minutes(body.get("weather_stale_minutes"))?;
-        }
+        let range_step = body
+            .get("range_step")
+            .and_then(|value| value.as_str())
+            .map(str::trim);
+        let wind_step = body
+            .get("wind_step")
+            .and_then(|value| value.as_str())
+            .map(str::trim);
         self.with_tx(|| {
-            self.conn.execute(
-                "UPDATE settings SET preset = ?1, units_json = ?2, appearance = ?3, large_text = ?4,
-                 reduced_motion = ?5, card_pinned = ?6, angular = ?7 WHERE id = 1",
-                params![
-                    units.preset,
-                    units.to_json().to_string(),
-                    appearance,
-                    bool_or(body, "large_text", false) as i64,
-                    bool_or(body, "reduced_motion", false) as i64,
-                    bool_or(body, "card_pinned", false) as i64,
-                    units.angular
-                ],
-            ).map_err(|err| err.to_string())?;
+            self.conn
+                .execute(
+                    "UPDATE settings SET preset = ?1, units_json = ?2, appearance = ?3, large_text = ?4,
+                     reduced_motion = ?5, card_pinned = ?6, angular = ?7 WHERE id = 1",
+                    params![
+                        units.preset,
+                        units.to_json().to_string(),
+                        appearance,
+                        large_text as i64,
+                        reduced_motion as i64,
+                        card_pinned as i64,
+                        units.angular
+                    ],
+                )
+                .map_err(|err| err.to_string())?;
             if let Some(paper) = paper {
                 self.remember_paper(paper)?;
             }
@@ -254,6 +250,47 @@ impl Store {
     }
 
     pub fn remember_solve(&self, body: &Value) -> Result<(), String> {
+        let angular = match body.get("angular") {
+            Some(Value::Null) | None => Value::String("mrad".into()),
+            Some(other) => other.clone(),
+        };
+        let range_step = {
+            let step = text_any(body, "range_step");
+            if step.is_empty() {
+                "10 m".to_string()
+            } else {
+                step
+            }
+        };
+        let wind_step = {
+            let step = text_any(body, "wind_step");
+            if step.is_empty() {
+                "1 mps".to_string()
+            } else {
+                step
+            }
+        };
+        let last_range = text_any(body, "range");
+        let last_wind_speed = text_any(body, "wind_speed");
+        let last_wind_direction = text_or(body, "wind_direction");
+        let last_inclination = text_any(body, "inclination");
+        let active_profile_id = text_or(body, "profile_id");
+        let units = self.units()?;
+        validate_settings(
+            &self.conn,
+            &json!({
+                "units": units.to_json(),
+                "angular": angular,
+                "active_profile_id": active_profile_id,
+                "range_step": range_step,
+                "wind_step": wind_step,
+                "last_range": last_range,
+                "last_wind_speed": last_wind_speed,
+                "last_wind_direction": last_wind_direction,
+                "last_inclination": last_inclination,
+            }),
+        )?;
+        let angular = angular.as_str().unwrap_or("mrad");
         let air = self.merged_air(body.get("current_air").unwrap_or(&default_air()))?;
         self.conn
             .execute(
@@ -266,30 +303,14 @@ impl Store {
                         .cloned()
                         .unwrap_or(default_effects())
                         .to_string(),
-                    text_any(body, "range"),
-                    text_any(body, "wind_speed"),
-                    text_or(body, "wind_direction"),
-                    text_any(body, "inclination"),
-                    body.get("angular")
-                        .and_then(|v| v.as_str())
-                        .unwrap_or("mrad"),
-                    text_or(body, "profile_id"),
-                    {
-                        let step = text_any(body, "range_step");
-                        if step.is_empty() {
-                            "10 m".into()
-                        } else {
-                            step
-                        }
-                    },
-                    {
-                        let step = text_any(body, "wind_step");
-                        if step.is_empty() {
-                            "1 mps".into()
-                        } else {
-                            step
-                        }
-                    }
+                    last_range,
+                    last_wind_speed,
+                    last_wind_direction,
+                    last_inclination,
+                    angular,
+                    active_profile_id,
+                    range_step,
+                    wind_step,
                 ],
             )
             .map_err(|err| err.to_string())?;
@@ -730,6 +751,238 @@ pub(super) fn decorate_air(value: &mut Value, units: &UnitSet) {
     }
 }
 
+pub(super) fn validate_settings(
+    conn: &rusqlite::Connection,
+    settings: &Value,
+) -> Result<(), String> {
+    if !settings.is_object() {
+        return Err("settings must be an object".into());
+    }
+    if let Some(value) = settings.get("preset").filter(|v| !v.is_null()) {
+        let preset = value
+            .as_str()
+            .ok_or("preset must be metric, us, or custom")?;
+        if !matches!(preset, "metric" | "us" | "custom") {
+            return Err("preset must be metric, us, or custom".into());
+        }
+    }
+    if let Some(value) = settings.get("appearance").filter(|v| !v.is_null()) {
+        let appearance = value
+            .as_str()
+            .ok_or("appearance must be follow, light, or dark")?;
+        if !matches!(appearance, "follow" | "light" | "dark") {
+            return Err("appearance must be follow, light, or dark".into());
+        }
+    }
+    if let Some(value) = settings.get("angular").filter(|v| !v.is_null()) {
+        let angular = value.as_str().ok_or("unknown angular unit")?;
+        if !is_valid_angular(angular) {
+            return Err(format!("unknown angular unit {angular}"));
+        }
+    }
+    if let Some(value) = settings.get("units").filter(|v| !v.is_null()) {
+        let map = value.as_object().ok_or("units must be an object")?;
+        for (key, unit_val) in map {
+            let Some(unit) = unit_val.as_str() else {
+                return Err(format!("invalid unit for {key}"));
+            };
+            let ok = match key.as_str() {
+                "length" | "small" => is_valid_length_unit(unit),
+                "mass" => is_valid_mass_unit(unit),
+                "velocity" => is_valid_velocity_unit(unit),
+                "temperature" => is_valid_temperature_unit(unit),
+                "pressure" => is_valid_pressure_unit(unit),
+                "angle" => is_valid_angle_unit(unit),
+                "energy" => is_valid_energy_unit(unit),
+                "angular" => is_valid_angular(unit),
+                _ => true,
+            };
+            if !ok {
+                return Err(format!("unknown {key} unit {unit}"));
+            }
+        }
+    }
+    if let Some(value) = settings.get("paper").filter(|v| !v.is_null()) {
+        let paper = value.as_str().ok_or("unknown card size")?;
+        if card_page(paper).is_none() {
+            return Err(format!("unknown card size {paper}"));
+        }
+    }
+    if let Some(value) = settings.get("weather_latitude").filter(|v| !v.is_null()) {
+        if !matches!(value, Value::String(_) | Value::Number(_))
+            || parse_coord(&coord_text(settings, "weather_latitude"), -90.0, 90.0).is_err()
+        {
+            return Err("place-latitude".into());
+        }
+    }
+    if let Some(value) = settings.get("weather_longitude").filter(|v| !v.is_null()) {
+        if !matches!(value, Value::String(_) | Value::Number(_))
+            || parse_coord(&coord_text(settings, "weather_longitude"), -180.0, 180.0).is_err()
+        {
+            return Err("place-longitude".into());
+        }
+    }
+    if let Some(value) = settings
+        .get("weather_stale_minutes")
+        .filter(|v| !v.is_null())
+    {
+        let _ = stale_minutes(Some(value))?;
+    }
+    let preset_hint = settings
+        .get("preset")
+        .and_then(|v| v.as_str())
+        .unwrap_or("metric");
+    let length_unit = settings
+        .pointer("/units/length")
+        .and_then(|v| v.as_str())
+        .unwrap_or(if preset_hint == "us" { "yd" } else { "m" });
+    let velocity_unit = settings
+        .pointer("/units/velocity")
+        .and_then(|v| v.as_str())
+        .unwrap_or(if preset_hint == "us" { "mph" } else { "mps" });
+    if let Some(value) = settings.get("range_step").filter(|v| !v.is_null()) {
+        let step = value.as_str().ok_or("range step must be a string")?.trim();
+        if step.is_empty() {
+            return Err("range step is empty".into());
+        }
+        let parsed = parse_quantity(step, Dimension::Length, Some(length_unit))
+            .map_err(|err| format!("range_step: {err}"))?;
+        if !parsed.is_finite() || parsed <= 0.0 {
+            return Err("range step must be positive".into());
+        }
+    }
+    if let Some(value) = settings.get("wind_step").filter(|v| !v.is_null()) {
+        let step = value.as_str().ok_or("wind step must be a string")?.trim();
+        if step.is_empty() {
+            return Err("wind step is empty".into());
+        }
+        let parsed = parse_quantity(step, Dimension::Velocity, Some(velocity_unit))
+            .map_err(|err| format!("wind_step: {err}"))?;
+        if !parsed.is_finite() || parsed <= 0.0 {
+            return Err("wind step must be positive".into());
+        }
+    }
+    if let Some(value) = settings.get("last_range").filter(|v| !v.is_null()) {
+        let text = value.as_str().ok_or("last_range must be a string")?.trim();
+        if !text.is_empty() {
+            let parsed = parse_quantity(text, Dimension::Length, Some(length_unit))
+                .map_err(|err| format!("last_range: {err}"))?;
+            if !parsed.is_finite() || parsed <= 0.0 {
+                return Err("last_range must be positive".into());
+            }
+        }
+    }
+    if let Some(value) = settings.get("last_wind_speed").filter(|v| !v.is_null()) {
+        let text = value
+            .as_str()
+            .ok_or("last_wind_speed must be a string")?
+            .trim();
+        if !text.is_empty() {
+            let parsed = parse_quantity(text, Dimension::Velocity, Some(velocity_unit))
+                .map_err(|err| format!("last_wind_speed: {err}"))?;
+            if !parsed.is_finite() || parsed < 0.0 {
+                return Err("last_wind_speed must not be negative".into());
+            }
+        }
+    }
+    if let Some(value) = settings.get("last_wind_direction").filter(|v| !v.is_null()) {
+        let text = value
+            .as_str()
+            .ok_or("last_wind_direction must be a string")?
+            .trim();
+        if !text.is_empty() {
+            let parsed = holdover_core::parse_wind_direction(text)
+                .map_err(|err| format!("last_wind_direction: {err}"))?;
+            if !parsed.is_finite() {
+                return Err("last_wind_direction is invalid".into());
+            }
+        }
+    }
+    if let Some(value) = settings.get("last_inclination").filter(|v| !v.is_null()) {
+        let text = value
+            .as_str()
+            .ok_or("last_inclination must be a string")?
+            .trim();
+        if !text.is_empty() {
+            let parsed = parse_quantity(text, Dimension::Angle, Some("deg"))
+                .map_err(|err| format!("last_inclination: {err}"))?;
+            if !parsed.is_finite() {
+                return Err("last_inclination is invalid".into());
+            }
+        }
+    }
+    if let Some(value) = settings.get("active_profile_id").filter(|v| !v.is_null()) {
+        let id = value.as_str().ok_or("active_profile_id must be a string")?;
+        if !id.is_empty() {
+            let found: Option<String> = conn
+                .query_row(
+                    "SELECT id FROM records WHERE id = ?1 AND kind = 'profile' AND deleted_at IS NULL",
+                    params![id],
+                    |row| row.get(0),
+                )
+                .optional()
+                .map_err(|err| err.to_string())?;
+            if found.is_none() {
+                return Err(format!("profile {id} was not found"));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn is_valid_angular(unit: &str) -> bool {
+    matches!(
+        unit.to_ascii_lowercase().as_str(),
+        "mrad" | "moa" | "iphy" | "cm@100m" | "cm/100m" | "clicks"
+    )
+}
+
+fn is_valid_length_unit(unit: &str) -> bool {
+    matches!(
+        unit.to_ascii_lowercase().as_str(),
+        "m" | "yd" | "ft" | "cm" | "mm" | "in"
+    )
+}
+
+fn is_valid_mass_unit(unit: &str) -> bool {
+    matches!(
+        unit.to_ascii_lowercase().as_str(),
+        "g" | "gr" | "kg" | "lb" | "oz"
+    )
+}
+
+fn is_valid_velocity_unit(unit: &str) -> bool {
+    matches!(
+        unit.to_ascii_lowercase().as_str(),
+        "mps" | "m/s" | "fps" | "ft/s" | "mph" | "km/h" | "kph" | "kn" | "kt"
+    )
+}
+
+fn is_valid_temperature_unit(unit: &str) -> bool {
+    matches!(unit.to_ascii_lowercase().as_str(), "c" | "f" | "k")
+}
+
+fn is_valid_pressure_unit(unit: &str) -> bool {
+    matches!(
+        unit.to_ascii_lowercase().as_str(),
+        "hpa" | "mbar" | "mb" | "inhg" | "mmhg" | "psi" | "pa" | "bar"
+    )
+}
+
+fn is_valid_angle_unit(unit: &str) -> bool {
+    matches!(
+        unit.to_ascii_lowercase().as_str(),
+        "mrad" | "mil" | "moa" | "iphy" | "cm@100m" | "cm/100m" | "deg" | "rad"
+    )
+}
+
+fn is_valid_energy_unit(unit: &str) -> bool {
+    matches!(
+        unit.to_ascii_lowercase().as_str(),
+        "j" | "ftlb" | "ft-lbf" | "ftlbf"
+    )
+}
+
 pub(super) fn apply_weather_meta(
     tx: &rusqlite::Transaction<'_>,
     settings: &Value,
@@ -738,21 +991,24 @@ pub(super) fn apply_weather_meta(
         meta_put_tx(tx, "weather_place", name)?;
     }
     if settings.get("weather_latitude").is_some() {
-        match settings.get("weather_latitude").and_then(|v| v.as_f64()) {
-            Some(value) => meta_put_tx(tx, "weather_latitude", &value.to_string())?,
-            None => meta_del_tx(tx, "weather_latitude")?,
+        match parse_coord(&coord_text(settings, "weather_latitude"), -90.0, 90.0) {
+            Ok(Some(value)) => meta_put_tx(tx, "weather_latitude", &value.to_string())?,
+            Ok(None) => meta_del_tx(tx, "weather_latitude")?,
+            Err(_) => return Err("place-latitude".into()),
         }
     }
     if settings.get("weather_longitude").is_some() {
-        match settings.get("weather_longitude").and_then(|v| v.as_f64()) {
-            Some(value) => meta_put_tx(tx, "weather_longitude", &value.to_string())?,
-            None => meta_del_tx(tx, "weather_longitude")?,
+        match parse_coord(&coord_text(settings, "weather_longitude"), -180.0, 180.0) {
+            Ok(Some(value)) => meta_put_tx(tx, "weather_longitude", &value.to_string())?,
+            Ok(None) => meta_del_tx(tx, "weather_longitude")?,
+            Err(_) => return Err("place-longitude".into()),
         }
     }
-    if let Some(minutes) = settings
+    if settings
         .get("weather_stale_minutes")
-        .and_then(|v| v.as_u64())
+        .is_some_and(|v| !v.is_null())
     {
+        let minutes = stale_minutes(settings.get("weather_stale_minutes"))?;
         meta_put_tx(tx, "weather_stale_minutes", &minutes.to_string())?;
     }
     Ok(())

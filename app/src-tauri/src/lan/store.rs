@@ -3,7 +3,9 @@
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 
-use holdover_core::{field_values, merge_private, FieldStamp, LanCommit, RecordStamp, Stamped};
+use holdover_core::{
+    field_values, merge_private, FieldStamp, LanCommit, RecordStamp, Stamped, LAN_SCHEMA,
+};
 use holdover_lan::{
     is_tailscale, new_identity, sort_hosts, Catalog, Identity, Library, Peer, DEFAULT_PORT,
 };
@@ -28,7 +30,7 @@ impl ArcCatalog {
             .device_id()?;
         Ok(Self {
             store,
-            schema: 1,
+            schema: LAN_SCHEMA,
             device_id,
         })
     }

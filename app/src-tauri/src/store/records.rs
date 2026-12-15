@@ -1028,19 +1028,6 @@ impl Store {
         Ok(out)
     }
 
-    pub(super) fn record_is_live(&self, id: &str) -> Result<bool, String> {
-        let found: Option<String> = self
-            .conn
-            .query_row(
-                "SELECT id FROM records WHERE id = ?1 AND deleted_at IS NULL",
-                params![id],
-                |row| row.get(0),
-            )
-            .optional()
-            .map_err(|err| err.to_string())?;
-        Ok(found.is_some())
-    }
-
     pub(super) fn live_ids(&self) -> Result<Vec<String>, String> {
         let mut stmt = self
             .conn

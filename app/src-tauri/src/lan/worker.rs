@@ -10,7 +10,7 @@ use std::time::Duration;
 
 use holdover_core::LanChoice;
 use holdover_lan::{
-    decode_qr_image, is_tailscale, join_pair_with, offer_qr, open_sync_many, parse_offer,
+    decode_qr_image, is_tailscale, join_pair_with_stop, offer_qr, open_sync_many, parse_offer,
     preview_value, sort_hosts, tailscale_hosts, tailscale_ipv6_only, unix_now, ClientSync,
     Identity, LanError, ListenerDoor, SyncListener, DEFAULT_PORT, PREVIEW_WAIT, SYNC_HANDSHAKE,
 };
@@ -442,11 +442,12 @@ impl LanHub {
         let shared = self.shared.clone();
         let stop_flag = stop.clone();
         thread::spawn(move || {
-            let result = join_pair_with(
+            let result = join_pair_with_stop(
                 &identity,
                 &offer,
                 unix_now(),
                 Duration::from_secs(8),
+                &stop_flag,
                 |phase| {
                     if stop_flag.load(Ordering::SeqCst) {
                         return;
@@ -724,6 +725,14 @@ impl LanHub {
                         let _ = guard.remember_peer_addr(&spki, &used_host, used_port);
                     }
                     lan_log("sync-begin", "ok", &used_host, used_port);
+                }
+                Ok(Err(err)) if err.code == "sync-yield" => {
+                    if let Ok(mut view) = shared.lock() {
+                        if view.message == "sync-reaching" && view.mode != LanMode::Preview {
+                            view.message.clear();
+                        }
+                    }
+                    lan_log_detail("sync-begin", "sync-yield", "");
                 }
                 Ok(Err(err)) => {
                     let code = if matches!(

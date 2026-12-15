@@ -128,8 +128,8 @@ pub fn parse_twist(input: &str) -> Result<Twist> {
         input: input.to_string(),
         reason: "expected a length such as 1:8in or 1:203mm",
     })?;
-    if value <= 0.0 {
-        return Err(Error::Invalid("twist length must be positive"));
+    if !(value.is_finite() && value > 0.0) {
+        return Err(Error::Invalid("twist length must be finite and positive"));
     }
     let unit_raw = spec[consumed..].trim().trim_matches('"');
     let metres = if unit_raw.is_empty() {
@@ -137,6 +137,9 @@ pub fn parse_twist(input: &str) -> Result<Twist> {
     } else {
         apply_unit(value, unit_raw, Dimension::Length, input)?
     };
+    if !(metres.is_finite() && metres > 0.0) {
+        return Err(Error::Invalid("twist length must be finite and positive"));
+    }
     Ok(Twist {
         metres_per_turn: metres,
         hand,
@@ -173,7 +176,7 @@ pub fn parse_wind_direction(dir: &str) -> Result<f64> {
             input: dir.to_string(),
             reason: "clock hour must be a number",
         })?;
-        if !(0.0..=12.0).contains(&h) {
+        if !h.is_finite() || !(0.0..=12.0).contains(&h) {
             return Err(Error::Parse {
                 what: "wind direction",
                 input: dir.to_string(),
@@ -192,6 +195,13 @@ pub fn parse_wind_direction(dir: &str) -> Result<f64> {
             input: dir.to_string(),
             reason: "degree value must be a number",
         })?;
+        if !deg.is_finite() {
+            return Err(Error::Parse {
+                what: "wind direction",
+                input: dir.to_string(),
+                reason: "degree value must be finite",
+            });
+        }
         return Ok(deg.to_radians());
     }
     let n: f64 = d.parse().map_err(|_| Error::Parse {
@@ -199,6 +209,13 @@ pub fn parse_wind_direction(dir: &str) -> Result<f64> {
         input: dir.to_string(),
         reason: "expected a clock hour (9oc) or degrees (90deg)",
     })?;
+    if !n.is_finite() {
+        return Err(Error::Parse {
+            what: "wind direction",
+            input: dir.to_string(),
+            reason: "wind direction must be finite",
+        });
+    }
     if (0.0..=12.0).contains(&n) && (n - n.round()).abs() < 1e-9 {
         let h = n.round();
         Ok(if h == 12.0 {
@@ -453,7 +470,15 @@ fn parse_number_token(token: &str) -> Result<f64> {
                 reason: "division by zero",
             });
         }
-        return Ok(sign * n / d);
+        let result = sign * n / d;
+        if !result.is_finite() {
+            return Err(Error::Parse {
+                what: "number",
+                input: token.to_string(),
+                reason: "number is not finite",
+            });
+        }
+        return Ok(result);
     }
     Ok(sign * parse_decimal(rest)?)
 }
@@ -488,11 +513,19 @@ fn parse_decimal(s: &str) -> Result<f64> {
     } else {
         s.to_string()
     };
-    normalized.parse::<f64>().map_err(|_| Error::Parse {
+    let parsed = normalized.parse::<f64>().map_err(|_| Error::Parse {
         what: "number",
         input: s.to_string(),
         reason: "not a number",
-    })
+    })?;
+    if !parsed.is_finite() {
+        return Err(Error::Parse {
+            what: "number",
+            input: s.to_string(),
+            reason: "number is not finite",
+        });
+    }
+    Ok(parsed)
 }
 
 #[cfg(test)]
@@ -606,5 +639,24 @@ mod tests {
         let w = parse_wind("3mps@9oc").unwrap();
         assert!((w.speed_mps - 3.0).abs() < 1e-12);
         assert!((w.from_clock_rad - 1.5 * std::f64::consts::PI).abs() < 1e-12);
+    }
+
+    #[test]
+    fn twist_and_wind_direction_reject_non_finite_values() {
+        assert!(parse_twist("1:inf").is_err());
+        assert!(parse_twist("1:nan").is_err());
+        assert!(parse_twist("1:infinity").is_err());
+        let huge = format!("1:{}in", "9".repeat(400));
+        assert!(parse_twist(&huge).is_err());
+
+        for bad in [
+            "nan", "NaN", "inf", "-inf", "infinity", "nan deg", "inf deg", "-inf deg", "nan oc",
+            "inf oc",
+        ] {
+            assert!(
+                parse_wind_direction(bad).is_err(),
+                "expected {bad:?} to be rejected"
+            );
+        }
     }
 }

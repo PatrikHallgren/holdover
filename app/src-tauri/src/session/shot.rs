@@ -40,12 +40,13 @@ pub fn solve(store: &Store, body: &Value) -> Result<Value, String> {
     let step = qty(body, "range_step", Dimension::Length, "m").unwrap_or(10.0);
     let wind_step = qty(body, "wind_step", Dimension::Velocity, "mps").unwrap_or(1.0);
     let sensitivity = nearby(&shot, range_m, step, wind_step, angular);
+    let units = store.units()?;
+    let lead_value = lead_of(&shot, body, range_m, point, angular, &units.length)?;
     let mut remembered = body.clone();
     if let Some(object) = remembered.as_object_mut() {
         object.insert("angular".into(), json!(angular));
     }
     store.remember_solve(&remembered)?;
-    let units = store.units()?;
     Ok(json!({
         "profile_id": meta.profile_id,
         "profile_label": meta.profile_label,
@@ -80,7 +81,7 @@ pub fn solve(store: &Store, body: &Value) -> Result<Value, String> {
         "sensitivity": sensitivity,
         "angular": angular,
         "truing": meta.truing_label,
-        "lead": lead_of(&shot, body, range_m, point, angular, &units.length)?,
+        "lead": lead_value,
         "disclaimer": holdover_core::DISCLAIMER,
     }))
 }
