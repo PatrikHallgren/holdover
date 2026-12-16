@@ -62,7 +62,7 @@ pub use sync::{
     is_deleted, later_time, merge_plan, merge_private, parse_bundle_doc, record_label,
     record_value, referenced_blobs, strip_private, BundleDoc, CopyStamp, Effect, FieldStamp,
     MergeRow, MergeStatus, Resolution, SeenRevision, SyncBase, SyncError, SyncRecord,
-    BUNDLE_FORMAT, BUNDLE_SCHEMA_VERSION, RECORD_KINDS,
+    BUNDLE_FORMAT, BUNDLE_SCHEMA_VERSION, COORD_KEYS, RECORD_KINDS,
 };
 pub use targets::{
     apply_target_edit, bounds_cm, library_value, mirror_paths, sanitize_svg, target_by_id,

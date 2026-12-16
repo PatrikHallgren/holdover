@@ -7,10 +7,12 @@ import {
   figureShown,
   figureSign,
   fmtSigned,
+  isoAgeSeconds,
   parseCount,
   parsePercent,
   tfFrom,
 } from "./js/format.js";
+import { lanChoiceReady } from "./js/lan.js";
 import {
   directed,
   formatDelta,
@@ -41,6 +43,44 @@ test("csvCell quotes RFC 4180 special characters and neutralizes spreadsheet for
   assert.equal(csvCell("+cmd|' /C calc'!A0"), "'+cmd|' /C calc'!A0");
   assert.equal(csvCell("-1+1"), "'-1+1");
   assert.equal(csvCell("@SUM(1,2)"), `"'@SUM(1,2)"`);
+  assert.equal(csvCell("\t=1+1"), "'\t=1+1");
+  assert.equal(csvCell(" =1+1"), "' =1+1");
+});
+
+test("isoAgeSeconds parses backend millisecond timestamps and stale thresholds", () => {
+  const now = Date.UTC(2026, 11, 16, 5, 0, 12, 123);
+  // Exact Rust now_iso() millisecond format, 1 hour + 1 second old -> stale at 60 min limit.
+  const staleAge = isoAgeSeconds("2026-12-16T04:00:11.123Z", now);
+  assert.equal(staleAge, 3601);
+  assert.ok(staleAge > 60 * 60);
+
+  // Fresh timestamp with fractional seconds and without fractional seconds.
+  assert.equal(isoAgeSeconds("2026-12-16T05:00:00.500Z", now), 11);
+  assert.equal(isoAgeSeconds("2026-12-16T05:00:00Z", now), 12);
+
+  // Invalid / out-of-range dates return NaN.
+  assert.ok(Number.isNaN(isoAgeSeconds("2026-13-16T04:00:12.123Z", now)));
+  assert.ok(Number.isNaN(isoAgeSeconds("not-a-timestamp", now)));
+});
+
+test("lanChoiceReady does not collide with Object.prototype keys", () => {
+  const choices = Object.create(null);
+  assert.equal(lanChoiceReady({ id: "__proto__", status: "conflict", conflicts: [] }, choices), false);
+  assert.equal(lanChoiceReady({ id: "constructor", status: "conflict", conflicts: [] }, choices), false);
+  assert.equal(lanChoiceReady({ id: "toString", status: "conflict", conflicts: [] }, choices), false);
+  // Even with a plain object passed by a caller, prototype keys must not count as resolved.
+  assert.equal(lanChoiceReady({ id: "__proto__", status: "conflict", conflicts: [] }, {}), false);
+  assert.equal(lanChoiceReady({ id: "toString", status: "conflict", conflicts: [] }, {}), false);
+  assert.equal(
+    lanChoiceReady(
+      { id: "r1", status: "conflict", conflicts: [{ field: "toString" }] },
+      { r1: { choice: "fields", fields: {} } },
+    ),
+    false,
+  );
+  choices["__proto__"] = { choice: "keep-mine" };
+  assert.equal(lanChoiceReady({ id: "__proto__", status: "conflict", conflicts: [] }, choices), true);
+  assert.equal(({}).choice, undefined);
 });
 
 test("parsePercent and parseCount handle decimals, commas, and invalid inputs", () => {

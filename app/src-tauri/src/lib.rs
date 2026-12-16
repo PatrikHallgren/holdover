@@ -46,10 +46,24 @@ fn install_panic_hook() {
     }));
 }
 
+struct StagedBundle {
+    token: String,
+    path: PathBuf,
+    bytes_written: u64,
+    expected_stamps: Option<BTreeMap<String, Option<holdover_core::RecordStamp>>>,
+}
+
+impl Drop for StagedBundle {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.path);
+    }
+}
+
 struct AppState {
     store: Arc<Mutex<Store>>,
     db_path: PathBuf,
     lan: Arc<Mutex<lan::LanHub>>,
+    staged_bundle: Mutex<Option<StagedBundle>>,
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
@@ -77,6 +91,10 @@ pub fn run() {
             export_bundle,
             preview_bundle,
             import_bundle,
+            stage_bundle_begin,
+            stage_bundle_chunk,
+            preview_staged_bundle,
+            import_staged_bundle,
             fetch_weather,
             apply_weather,
             point_blank,
@@ -117,6 +135,7 @@ pub fn run() {
                 store,
                 db_path: path,
                 lan,
+                staged_bundle: Mutex::new(None),
             });
             let handle = app.handle().clone();
             std::thread::spawn(move || theme_loop(handle));
@@ -464,11 +483,10 @@ fn export_library(
             "holdover-{}.json",
             store::now_iso().replace(':', "")
         ));
-        fs::write(
+        store::write_private_file(
             &path,
-            serde_json::to_vec_pretty(&doc).map_err(|err| err.to_string())?,
-        )
-        .map_err(|err| err.to_string())?;
+            &serde_json::to_vec_pretty(&doc).map_err(|err| err.to_string())?,
+        )?;
         Ok(json!({ "path": path, "document": doc }))
     })
 }
@@ -485,7 +503,7 @@ fn export_library_csv(
             "holdover-{}.csv",
             store::now_iso().replace(':', "")
         ));
-        fs::write(&path, &csv).map_err(|err| err.to_string())?;
+        store::write_private_file(&path, csv.as_bytes())?;
         Ok(json!({ "path": path, "csv": csv }))
     })
 }
@@ -614,10 +632,121 @@ fn export_bundle(
             "holdover-{}.holdover",
             store::now_iso().replace(':', "")
         ));
-        fs::write(&path, &bytes).map_err(|err| err.to_string())?;
+        store::write_private_file(&path, &bytes)?;
         store.anchor_bundle_bases()?;
         Ok(json!({ "path": path }))
     })
+}
+
+#[tauri::command]
+fn stage_bundle_begin(state: tauri::State<'_, AppState>) -> Result<Value, String> {
+    let path = store::write_temp_file("holdover-bundle-stage", "holdover", &[])?;
+    let token = uuid::Uuid::new_v4().to_string();
+    let mut slot = state
+        .staged_bundle
+        .lock()
+        .map_err(|_| "the bundle stage is busy".to_string())?;
+    *slot = Some(StagedBundle {
+        token: token.clone(),
+        path,
+        bytes_written: 0,
+        expected_stamps: None,
+    });
+    Ok(json!({ "token": token }))
+}
+
+#[tauri::command]
+fn stage_bundle_chunk(
+    state: tauri::State<'_, AppState>,
+    token: String,
+    chunk_base64: String,
+) -> Result<Value, String> {
+    use std::io::Write;
+    let bytes = store::decode_base64_limit(&chunk_base64, 8 * 1024 * 1024)
+        .map_err(|_| "bundle-corrupt".to_string())?;
+    let mut slot = state
+        .staged_bundle
+        .lock()
+        .map_err(|_| "the bundle stage is busy".to_string())?;
+    let Some(staged) = slot.as_mut().filter(|item| item.token == token) else {
+        return Err("bundle-corrupt".into());
+    };
+    let next_total = staged.bytes_written.saturating_add(bytes.len() as u64);
+    if next_total > bundle::MAX_TOTAL {
+        *slot = None;
+        return Err("bundle-too-large".into());
+    }
+    let mut file = fs::OpenOptions::new()
+        .append(true)
+        .open(&staged.path)
+        .map_err(|_| "bundle-corrupt".to_string())?;
+    file.write_all(&bytes)
+        .map_err(|_| "bundle-corrupt".to_string())?;
+    staged.bytes_written = next_total;
+    Ok(json!({ "bytes": next_total }))
+}
+
+#[tauri::command]
+fn preview_staged_bundle(
+    state: tauri::State<'_, AppState>,
+    token: String,
+) -> Result<Value, String> {
+    let path = {
+        let slot = state
+            .staged_bundle
+            .lock()
+            .map_err(|_| "the bundle stage is busy".to_string())?;
+        let Some(staged) = slot.as_ref().filter(|item| item.token == token) else {
+            return Err("bundle-corrupt".into());
+        };
+        staged.path.clone()
+    };
+    let (preview, stamps) = with_store(state.clone(), |store| store.preview_bundle_path(&path))?;
+    let mut slot = state
+        .staged_bundle
+        .lock()
+        .map_err(|_| "the bundle stage is busy".to_string())?;
+    if let Some(staged) = slot.as_mut().filter(|item| item.token == token) {
+        staged.expected_stamps = Some(stamps);
+    }
+    Ok(preview)
+}
+
+#[tauri::command]
+fn import_staged_bundle(
+    state: tauri::State<'_, AppState>,
+    token: String,
+    resolutions: Option<Value>,
+) -> Result<Value, String> {
+    let chosen = bundle::resolutions_from_value(&resolutions.unwrap_or_else(|| json!({})))?;
+    let staged = {
+        let mut slot = state
+            .staged_bundle
+            .lock()
+            .map_err(|_| "the bundle stage is busy".to_string())?;
+        if !slot.as_ref().is_some_and(|item| item.token == token) {
+            return Err("bundle-corrupt".into());
+        }
+        slot.take().ok_or("bundle-corrupt")?
+    };
+    let expected = staged.expected_stamps.as_ref().ok_or("bundle-corrupt")?;
+    let result = with_store(state.clone(), |store| {
+        store.import_bundle_path_checked(&staged.path, &chosen, expected)
+    });
+    if result.is_err() {
+        // Keep the staged file if the user just needs to resolve a conflict,
+        // unless the library changed underneath them.
+        if let Err(ref code) = result {
+            if code != "bundle-changed" {
+                if let Ok(mut slot) = state.staged_bundle.lock() {
+                    if slot.is_none() {
+                        *slot = Some(staged);
+                    }
+                }
+            }
+        }
+    }
+    result
 }
 
 #[tauri::command]
@@ -704,10 +833,13 @@ fn lan_act(state: tauri::State<'_, AppState>, body: Value) -> Result<Value, Stri
         }
         "forget" => {
             let spki = body.get("spki").and_then(Value::as_str).unwrap_or("");
-            let guard = store
-                .lock()
-                .map_err(|_| "the library is busy".to_string())?;
-            guard.forget_peer(spki)?;
+            {
+                let guard = store
+                    .lock()
+                    .map_err(|_| "the library is busy".to_string())?;
+                guard.forget_peer(spki)?;
+            }
+            hub.revoke_peer(store.clone(), spki);
         }
         "decode-qr" => {
             let bytes = body
@@ -752,7 +884,7 @@ fn backup_dir(state: &AppState) -> Result<PathBuf, String> {
         .parent()
         .unwrap_or(Path::new("/tmp"))
         .join("backups");
-    fs::create_dir_all(&dir).map_err(|err| err.to_string())?;
+    store::ensure_private_dir(&dir)?;
     Ok(dir)
 }
 
@@ -802,6 +934,9 @@ fn theme_loop(handle: tauri::AppHandle) {
             }
             last_body = Some(body);
         }
+        #[cfg(target_os = "android")]
+        std::thread::sleep(Duration::from_secs(3));
+        #[cfg(not(target_os = "android"))]
         std::thread::sleep(Duration::from_millis(500));
     }
 }

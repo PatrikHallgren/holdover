@@ -20,9 +20,9 @@ pub use identity::{
     pin_from_hex, unix_now, Identity, Offer,
 };
 pub use session::{
-    join_pair, join_pair_with, join_pair_with_stop, open_sync, open_sync_many, preview_value,
-    AcceptedSync, Catalog, ClientSync, Library, ListenerDoor, PairWait, Peer, Pending,
-    SyncListener, PREVIEW_WAIT, SYNC_HANDSHAKE,
+    join_pair, join_pair_with, join_pair_with_stop, open_sync, open_sync_many,
+    open_sync_many_with_stop, preview_value, AcceptedSync, Catalog, ClientSync, Library,
+    ListenerDoor, PairWait, Peer, Pending, StreamAbort, SyncListener, PREVIEW_WAIT, SYNC_HANDSHAKE,
 };
 pub use tls::LanError;
 

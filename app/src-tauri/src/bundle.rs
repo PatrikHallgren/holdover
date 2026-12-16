@@ -4,25 +4,28 @@
 //! Bundle bytes are stored data. They are never executed.
 
 use std::collections::BTreeMap;
-use std::io::{Cursor, Read, Write};
+use std::fs::File;
+use std::io::{Cursor, Read, Seek, Write};
+use std::path::Path;
 
 use holdover_core::{
     bundle_doc_value, choices_for, effect, field_values, merge_plan, merge_private,
     parse_bundle_doc, referenced_blobs, strip_private, BundleDoc, CopyStamp, FieldStamp,
-    Resolution, SeenRevision, SyncBase, SyncRecord, BUNDLE_FORMAT, BUNDLE_SCHEMA_VERSION,
+    RecordStamp, Resolution, SeenRevision, SyncBase, SyncRecord, BUNDLE_FORMAT,
+    BUNDLE_SCHEMA_VERSION,
 };
-use rusqlite::params;
+use rusqlite::{params, OptionalExtension, Transaction, TransactionBehavior};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
 use zip::write::SimpleFileOptions;
 use zip::{CompressionMethod, ZipArchive, ZipWriter};
 
-use crate::store::{decode_base64, hex_encode, now_iso, Store};
+use crate::store::{decode_base64_limit, hex_encode, now_iso, Store};
 
-const MAX_ENTRY: u64 = 32 * 1024 * 1024;
-const MAX_TOTAL: u64 = 256 * 1024 * 1024;
-const MAX_FILES: usize = 4096;
+pub(crate) const MAX_ENTRY: u64 = 32 * 1024 * 1024;
+pub(crate) const MAX_TOTAL: u64 = 256 * 1024 * 1024;
+pub(crate) const MAX_FILES: usize = 4096;
 
 impl Store {
     pub fn export_bundle_bytes(&self, include_location: bool) -> Result<Vec<u8>, String> {
@@ -39,11 +42,17 @@ impl Store {
                 .then_with(|| left.id.cmp(&right.id))
         });
         let hashes = referenced_blobs(&exported);
+        if hashes.len() + 2 > MAX_FILES {
+            return Err("bundle-too-large".into());
+        }
         let mut blobs = Vec::new();
         for hash in &hashes {
             let bytes = self.read_blob(hash)?;
-            if !attachment_ok(&bytes) || bytes.len() as u64 > MAX_ENTRY {
+            if !attachment_ok(&bytes) {
                 return Err("bundle-missing-pdf".into());
+            }
+            if bytes.len() as u64 > MAX_ENTRY {
+                return Err("bundle-too-large".into());
             }
             blobs.push((hash.clone(), bytes));
         }
@@ -103,22 +112,111 @@ impl Store {
         commit: bool,
         abort_after: Option<usize>,
     ) -> Result<Value, String> {
-        let mut opened = open_entries(bytes)?;
+        let opened = open_entries(bytes)?;
+        self.import_bundle_entries(opened, resolutions, commit, abort_after, None)
+            .map(|(value, _)| value)
+    }
+
+    pub fn preview_bundle_path(
+        &self,
+        path: &Path,
+    ) -> Result<(Value, BTreeMap<String, Option<RecordStamp>>), String> {
+        let opened = open_entries_path(path)?;
+        self.import_bundle_entries(opened, &BTreeMap::new(), false, None, None)
+    }
+
+    pub fn import_bundle_path_checked(
+        &self,
+        path: &Path,
+        resolutions: &BTreeMap<String, Resolution>,
+        expected_stamps: &BTreeMap<String, Option<RecordStamp>>,
+    ) -> Result<Value, String> {
+        let opened = open_entries_path(path)?;
+        self.import_bundle_entries(opened, resolutions, true, None, Some(expected_stamps))
+            .map(|(value, _)| value)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn preview_bundle_bytes_with_stamps(
+        &self,
+        bytes: &[u8],
+    ) -> Result<(Value, BTreeMap<String, Option<RecordStamp>>), String> {
+        let opened = open_entries(bytes)?;
+        self.import_bundle_entries(opened, &BTreeMap::new(), false, None, None)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn import_bundle_bytes_checked(
+        &self,
+        bytes: &[u8],
+        resolutions: &BTreeMap<String, Resolution>,
+        expected_stamps: &BTreeMap<String, Option<RecordStamp>>,
+    ) -> Result<Value, String> {
+        let opened = open_entries(bytes)?;
+        self.import_bundle_entries(opened, resolutions, true, None, Some(expected_stamps))
+            .map(|(value, _)| value)
+    }
+
+    fn import_bundle_entries(
+        &self,
+        mut opened: BTreeMap<String, Vec<u8>>,
+        resolutions: &BTreeMap<String, Resolution>,
+        commit: bool,
+        abort_after: Option<usize>,
+        expected_stamps: Option<&BTreeMap<String, Option<RecordStamp>>>,
+    ) -> Result<(Value, BTreeMap<String, Option<RecordStamp>>), String> {
         let doc = document_from_entries(&opened)?;
         let blobs = blobs_from_entries(&mut opened, &doc)?;
         drop(opened);
-        let local = load_records(&self.conn)?;
-        let bases = load_bases(&self.conn)?;
         let strip = !doc.include_location;
+        if !commit {
+            let local = load_records(&self.conn)?;
+            let bases = load_bases(&self.conn)?;
+            let rows = merge_plan(&local, &doc.records, &bases, strip);
+            let local_only = local
+                .iter()
+                .filter(|record| !doc.records.iter().any(|remote| remote.id == record.id))
+                .count();
+            let stamps = stamps_for_rows(&rows);
+            let preview = preview_json(&doc, &rows, local_only, false);
+            return Ok((preview, stamps));
+        }
+        // Hold a BEGIN IMMEDIATE write transaction across load, optimistic
+        // concurrency checks, merge planning, record writes, and blob writes so
+        // no concurrent writer can slip in between preview/load and commit.
+        let tx = Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)
+            .map_err(|err| err.to_string())?;
+        if let Some(expected) = expected_stamps {
+            for (id, want) in expected {
+                let current: Option<RecordStamp> = tx
+                    .query_row(
+                        "SELECT device_id, revision, updated_at, deleted_at FROM records WHERE id = ?1",
+                        params![id],
+                        |row| {
+                            Ok(RecordStamp {
+                                device_id: row.get(0)?,
+                                revision: row.get(1)?,
+                                updated_at: row.get(2)?,
+                                deleted_at: row.get(3)?,
+                            })
+                        },
+                    )
+                    .optional()
+                    .map_err(|err| err.to_string())?;
+                if &current != want {
+                    return Err("bundle-changed".into());
+                }
+            }
+        }
+        let local = load_records(&tx)?;
+        let bases = load_bases(&tx)?;
         let rows = merge_plan(&local, &doc.records, &bases, strip);
         let local_only = local
             .iter()
             .filter(|record| !doc.records.iter().any(|remote| remote.id == record.id))
             .count();
+        let stamps = stamps_for_rows(&rows);
         let preview = preview_json(&doc, &rows, local_only, false);
-        if !commit {
-            return Ok(preview);
-        }
         let device = self.device_id()?;
         let mut planned = Vec::new();
         for row in &rows {
@@ -136,10 +234,6 @@ impl Store {
             .map_err(|err| err.code())?;
             planned.push((row, effect));
         }
-        let tx = self
-            .conn
-            .unchecked_transaction()
-            .map_err(|err| err.to_string())?;
         let mut writes = 0usize;
         for (row, effect) in &planned {
             if let Some(record) = effect.write.clone() {
@@ -173,8 +267,19 @@ impl Store {
         if let Some(object) = written.as_object_mut() {
             object.insert("written".into(), json!(true));
         }
-        Ok(written)
+        Ok((written, stamps))
     }
+}
+
+fn stamps_for_rows(rows: &[holdover_core::MergeRow]) -> BTreeMap<String, Option<RecordStamp>> {
+    let mut out = BTreeMap::new();
+    for row in rows {
+        out.insert(
+            row.id.clone(),
+            row.local.as_ref().map(RecordStamp::from_record),
+        );
+    }
+    out
 }
 
 pub fn resolutions_from_value(value: &Value) -> Result<BTreeMap<String, Resolution>, String> {
@@ -191,10 +296,14 @@ pub fn resolutions_from_value(value: &Value) -> Result<BTreeMap<String, Resoluti
 }
 
 pub fn decode_bundle_bytes(text: &str) -> Result<Vec<u8>, String> {
-    decode_base64(text).map_err(|_| "bundle-corrupt".to_string())
+    decode_base64_limit(text, MAX_TOTAL as usize).map_err(|_| "bundle-corrupt".to_string())
 }
 
 fn pack_bundle(entries: &[(String, Vec<u8>)]) -> Result<Vec<u8>, String> {
+    // +1 for manifest.json so export enforces the exact same cap as open_entries.
+    if entries.len() + 1 > MAX_FILES {
+        return Err("bundle-too-large".into());
+    }
     let mut files = Vec::new();
     for (path, bytes) in entries {
         files.push(json!({"path": path, "sha256": sha256(bytes)}));
@@ -205,6 +314,19 @@ fn pack_bundle(entries: &[(String, Vec<u8>)]) -> Result<Vec<u8>, String> {
         "files": files,
     }))
     .map_err(|_| "bundle-corrupt".to_string())?;
+    if manifest.len() as u64 > MAX_ENTRY {
+        return Err("bundle-too-large".into());
+    }
+    let mut total = manifest.len() as u64;
+    for (_, bytes) in entries {
+        if bytes.len() as u64 > MAX_ENTRY {
+            return Err("bundle-too-large".into());
+        }
+        total = total.saturating_add(bytes.len() as u64);
+        if total > MAX_TOTAL {
+            return Err("bundle-too-large".into());
+        }
+    }
     let mut writer = ZipWriter::new(Cursor::new(Vec::new()));
     let options = SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
     writer
@@ -232,8 +354,27 @@ fn open_entries(bytes: &[u8]) -> Result<BTreeMap<String, Vec<u8>>, String> {
     if !looks_like_zip(bytes) {
         return Err("bundle-foreign".into());
     }
-    let mut archive =
-        ZipArchive::new(Cursor::new(bytes)).map_err(|_| "bundle-truncated".to_string())?;
+    open_entries_reader(Cursor::new(bytes))
+}
+
+fn open_entries_path(path: &Path) -> Result<BTreeMap<String, Vec<u8>>, String> {
+    let mut file = File::open(path).map_err(|_| "bundle-corrupt".to_string())?;
+    let mut magic = [0u8; 4];
+    let n = file
+        .read(&mut magic)
+        .map_err(|_| "bundle-truncated".to_string())?;
+    if n == 0 {
+        return Err("bundle-truncated".into());
+    }
+    if !looks_like_zip(&magic[..n]) {
+        return Err("bundle-foreign".into());
+    }
+    file.rewind().map_err(|_| "bundle-corrupt".to_string())?;
+    open_entries_reader(file)
+}
+
+fn open_entries_reader<R: Read + Seek>(reader: R) -> Result<BTreeMap<String, Vec<u8>>, String> {
+    let mut archive = ZipArchive::new(reader).map_err(|_| "bundle-truncated".to_string())?;
     if archive.len() > MAX_FILES {
         return Err("bundle-corrupt".into());
     }
@@ -243,7 +384,10 @@ fn open_entries(bytes: &[u8]) -> Result<BTreeMap<String, Vec<u8>>, String> {
         let mut file = archive
             .by_index(index)
             .map_err(|_| "bundle-truncated".to_string())?;
-        let name = file.name().replace('\\', "/");
+        let name = file
+            .name()
+            .map_err(|_| "bundle-corrupt".to_string())?
+            .replace('\\', "/");
         if name.ends_with('/') {
             if name != "blobs/" {
                 return Err("bundle-foreign".into());
@@ -1230,5 +1374,96 @@ mod tests {
             )
             .unwrap();
         assert!(count > 0, "expected field_rev to be populated after import");
+    }
+
+    #[test]
+    fn bundle_export_redacts_rifle_serial_inside_history_snapshots() {
+        let source = temp_store();
+        let saved = rifle(&source, "Tikka", "SUPER-SECRET-99");
+        let id = saved["id"].as_str().unwrap().to_string();
+        // Edit the rifle so a history snapshot of the old rifle is created.
+        source
+            .save_rifle(&json!({
+                "id": id,
+                "label": "Tikka Renamed",
+                "sight_height": "42 mm",
+                "twist": "1:8",
+                "serial": "SUPER-SECRET-99",
+            }))
+            .unwrap();
+        let bytes = published(&source, true);
+        let opened = open_entries(&bytes).unwrap();
+        let doc = document_from_entries(&opened).unwrap();
+        let history: Vec<_> = doc
+            .records
+            .iter()
+            .filter(|rec| rec.kind == "history")
+            .collect();
+        assert!(!history.is_empty());
+        for entry in history {
+            assert_eq!(
+                entry.body["snapshot"]["serial"], "",
+                "history snapshot must not leak rifle serial"
+            );
+        }
+    }
+
+    #[test]
+    fn bundle_commit_aborts_when_local_record_changes_after_preview() {
+        let source = temp_store();
+        let saved = rifle(&source, "Alpha", "SN-1");
+        let id = saved["id"].as_str().unwrap().to_string();
+        let bytes = published(&source, false);
+
+        let dest = temp_store();
+        dest.import_bundle_bytes(&bytes, &BTreeMap::new(), true, None)
+            .unwrap();
+
+        // Source updates the rifle and publishes a new bundle.
+        source
+            .save_rifle(&json!({
+                "id": id,
+                "label": "Alpha Remote",
+                "sight_height": "38 mm",
+                "twist": "1:8",
+                "serial": "SN-1",
+            }))
+            .unwrap();
+        let updated_bundle = published(&source, false);
+
+        // Dest previews the bundle, capturing expected_stamps.
+        let (_preview, stamps) = dest
+            .preview_bundle_bytes_with_stamps(&updated_bundle)
+            .unwrap();
+
+        // A concurrent edit modifies the local record before commit.
+        dest.save_rifle(&json!({
+            "id": id,
+            "label": "Alpha Local Concurrent",
+            "sight_height": "38 mm",
+            "twist": "1:8",
+            "serial": "SN-LOCAL",
+        }))
+        .unwrap();
+
+        let err = dest
+            .import_bundle_bytes_checked(&updated_bundle, &BTreeMap::new(), &stamps)
+            .unwrap_err();
+        assert_eq!(err, "bundle-changed");
+        assert_eq!(stored_body(&dest, &id)["label"], "Alpha Local Concurrent");
+    }
+
+    #[test]
+    fn pack_bundle_enforces_shared_entry_and_file_count_limits() {
+        let too_many: Vec<(String, Vec<u8>)> = (0..MAX_FILES)
+            .map(|i| (format!("blobs/{i:064x}"), vec![1u8]))
+            .collect();
+        assert_eq!(pack_bundle(&too_many).unwrap_err(), "bundle-too-large");
+
+        let too_big = vec![(
+            "blobs/".to_string() + &"a".repeat(64),
+            vec![0u8; MAX_ENTRY as usize + 1],
+        )];
+        assert_eq!(pack_bundle(&too_big).unwrap_err(), "bundle-too-large");
     }
 }

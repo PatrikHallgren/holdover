@@ -803,6 +803,88 @@ fn quantity_text_drops_unknown_unit_label() {
     assert_eq!(quantity_text(500.0, "furlong"), "500");
 }
 
+#[test]
+fn json_backup_round_trip_restores_pdf_and_group_photo_into_fresh_db() {
+    let source = temp_store();
+    let pdf_bytes = b"%PDF-1.4\n1 0 obj<<>>endobj\n%%EOF\n";
+    let saved_doc = source
+        .save_document(&json!({
+            "title": "Load data PDF",
+            "file": {
+                "filename": "loads.pdf",
+                "base64": base64_std(pdf_bytes),
+            }
+        }))
+        .unwrap();
+    let doc_id = saved_doc["id"].as_str().unwrap().to_string();
+    let doc_hash = saved_doc["sha256"].as_str().unwrap().to_string();
+
+    // Minimal valid PNG header + bytes for a group photograph blob.
+    let photo_bytes = b"\x89PNG\r\n\x1a\nfake-group-photo-payload";
+    let photo_hash = source.put_blob(photo_bytes).unwrap();
+    source
+        .write_record(
+            "group",
+            &json!({}),
+            json!({
+                "label": "100m zero group",
+                "photo": { "sha256": photo_hash, "filename": "target.png", "width": 100, "height": 100 },
+            }),
+        )
+        .unwrap();
+
+    let backup = source.export_library().unwrap();
+    assert!(backup["blobs"][&doc_hash].is_string());
+    assert!(backup["blobs"][&photo_hash].is_string());
+
+    // Restore into a completely fresh Store in a separate directory.
+    let dest = temp_store();
+    assert!(dest.read_blob(&doc_hash).is_err());
+    assert!(dest.read_blob(&photo_hash).is_err());
+
+    dest.import_library(&backup, true).unwrap();
+    assert_eq!(dest.read_blob(&doc_hash).unwrap(), pdf_bytes);
+    assert_eq!(dest.read_blob(&photo_hash).unwrap(), photo_bytes);
+    let restored_doc = dest.record_value("document", &doc_id).unwrap();
+    assert_eq!(restored_doc["sha256"], doc_hash);
+}
+
+#[cfg(unix)]
+#[test]
+fn sensitive_database_and_blob_files_use_private_permissions() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir =
+        std::env::temp_dir().join(format!("holdover-perms-{}", uuid::Uuid::new_v4().simple()));
+    let db_path = dir.join("holdover.db");
+    let store = Store::open(&db_path).unwrap();
+    let pdf = b"%PDF-1.4\n%%EOF\n";
+    let hash = store.put_blob(pdf).unwrap();
+    let blob_path = store.blob_path(&hash).unwrap();
+    let blob_dir = blob_path.parent().unwrap();
+
+    let dir_mode = std::fs::metadata(&dir).unwrap().permissions().mode() & 0o777;
+    let db_mode = std::fs::metadata(&db_path).unwrap().permissions().mode() & 0o777;
+    let blob_dir_mode = std::fs::metadata(blob_dir).unwrap().permissions().mode() & 0o777;
+    let blob_mode = std::fs::metadata(&blob_path).unwrap().permissions().mode() & 0o777;
+    assert_eq!(dir_mode, 0o700, "data directory must be 0700");
+    assert_eq!(db_mode, 0o600, "database file must be 0600");
+    assert_eq!(blob_dir_mode, 0o700, "blob directory must be 0700");
+    assert_eq!(blob_mode, 0o600, "blob file must be 0600");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn android_manifest_disables_auto_backup() {
+    let manifest_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("gen/android/app/src/main/AndroidManifest.xml");
+    let xml = std::fs::read_to_string(&manifest_path).unwrap();
+    assert!(
+        xml.contains("android:allowBackup=\"false\""),
+        "AndroidManifest.xml must disable Auto Backup to protect the LAN private key"
+    );
+}
+
 fn base64_std(bytes: &[u8]) -> String {
     const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     let mut out = String::new();

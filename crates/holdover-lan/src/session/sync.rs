@@ -24,9 +24,42 @@ use super::{
 use crate::discover::{bind_listener, bind_tailscale_listener};
 use crate::identity::{make_offer, Identity, Offer};
 use crate::tls::{
-    accept_tls_until, connect_tls, hex_encode, peer_spki_of, read_json, read_json_limit_until,
-    server_config, ClientStream, LanError,
+    accept_tls_until_stop, connect_tls_until, hex_encode, peer_spki_of, read_json, read_json_limit,
+    server_config, ClientStream, DeadlineIo, LanError,
 };
+
+/// Handle that revokes an in-flight LAN stream by setting its stop flag and
+/// shutting down the underlying TCP socket.
+#[derive(Clone)]
+pub struct StreamAbort {
+    sock: Arc<Mutex<Option<TcpStream>>>,
+    stop: Arc<AtomicBool>,
+}
+
+impl StreamAbort {
+    pub fn from_stop(stop: Arc<AtomicBool>) -> Self {
+        Self {
+            sock: Arc::new(Mutex::new(None)),
+            stop,
+        }
+    }
+
+    pub(crate) fn new(sock: Option<TcpStream>, stop: Arc<AtomicBool>) -> Self {
+        Self {
+            sock: Arc::new(Mutex::new(sock)),
+            stop,
+        }
+    }
+
+    pub fn abort(&self) {
+        self.stop.store(true, Ordering::SeqCst);
+        if let Ok(guard) = self.sock.lock() {
+            if let Some(sock) = guard.as_ref() {
+                let _ = sock.shutdown(Shutdown::Both);
+            }
+        }
+    }
+}
 
 pub struct SyncListener {
     listener: TcpListener,
@@ -174,9 +207,13 @@ impl SyncListener {
 
     pub fn accept_sync(&mut self, timeout: Duration) -> Result<AcceptedSync, LanError> {
         let tcp = accept_one(&self.listener, timeout)?;
+        let snap = self.door.snapshot();
+        if snap.tailscale_only && !stream_is_tailscale(&tcp) {
+            drop(tcp);
+            return Err(LanError::new("not-tailscale"));
+        }
         let _ = tcp.set_read_timeout(Some(SYNC_HANDSHAKE));
         let _ = tcp.set_write_timeout(Some(SYNC_HANDSHAKE));
-        let snap = self.door.snapshot();
         Ok(AcceptedSync {
             tcp,
             identity: snap.identity,
@@ -190,6 +227,7 @@ impl SyncListener {
                 busy: gate.busy,
             }),
             on_pair: None,
+            stop: Arc::new(AtomicBool::new(false)),
         })
     }
 
@@ -214,11 +252,20 @@ pub struct AcceptedSync {
     tailscale_only: bool,
     pairing: Option<AcceptedPair>,
     on_pair: Option<PairHandler>,
+    stop: Arc<AtomicBool>,
 }
 
 impl AcceptedSync {
     pub fn set_pins(&mut self, pins: Vec<[u8; 32]>) {
         self.pins = pins;
+    }
+
+    pub fn abort_handle(&self) -> StreamAbort {
+        StreamAbort::new(self.tcp.try_clone().ok(), self.stop.clone())
+    }
+
+    pub fn set_stop(&mut self, stop: Arc<AtomicBool>) {
+        self.stop = stop;
     }
 
     pub fn local_name(&self) -> &str {
@@ -244,18 +291,23 @@ impl AcceptedSync {
         stage: impl Fn(&str),
     ) -> Result<(), LanError> {
         stage("accept");
-        let deadline = Instant::now() + SYNC_HANDSHAKE;
+        let handshake_deadline = Instant::now() + SYNC_HANDSHAKE;
+        let stop = self.stop.clone();
         let tcp = self.tcp;
         if self.tailscale_only && !stream_is_tailscale(&tcp) {
             drop(tcp);
             return Err(LanError::new("not-tailscale"));
         }
-        let mut tls = accept_tls_until(tcp, self.config.clone(), deadline)?;
+        let mut tls =
+            accept_tls_until_stop(tcp, self.config.clone(), handshake_deadline, Some(&stop))?;
         let peer = match peer_spki_of(tls.conn.peer_certificates()) {
             Ok(peer) => peer,
             Err(_) => return Err(LanError::new("tls")),
         };
-        let hello = read_json_limit_until(&mut tls, PRE_AUTH_MAX_FRAME, deadline)?;
+        let hello = read_json_limit(
+            &mut DeadlineIo::new(&mut tls, handshake_deadline, Some(&stop)),
+            PRE_AUTH_MAX_FRAME,
+        )?;
         let kind = msg_type(&hello);
         if kind == Some("pair-hello") {
             return finish_accepted_pair(
@@ -267,21 +319,21 @@ impl AcceptedSync {
             );
         }
         if kind != Some("sync-hello") {
-            send_wire(
-                &mut tls,
+            let _ = send_wire(
+                &mut DeadlineIo::new(&mut tls, handshake_deadline, Some(&stop)),
                 &WireOut::SyncRefuse {
                     code: "unauthorized",
                 },
-            )?;
+            );
             return Err(LanError::new("unauthorized"));
         }
         if !self.pins.iter().any(|pin| pin == &peer) {
-            send_wire(
-                &mut tls,
+            let _ = send_wire(
+                &mut DeadlineIo::new(&mut tls, handshake_deadline, Some(&stop)),
                 &WireOut::SyncRefuse {
                     code: "unauthorized",
                 },
-            )?;
+            );
             return Err(LanError::with_detail("unauthorized", "pin"));
         }
         stage("hello");
@@ -290,13 +342,16 @@ impl AcceptedSync {
         // When both sides dial, the smaller device id stays the initiator.
         // The other side closes its outbound attempt and only serves this one.
         if dialing.load(Ordering::SeqCst) != 0 && !remote_id.is_empty() && remote_id > local_id {
-            send_wire(&mut tls, &WireOut::SyncRefuse { code: "sync-yield" })?;
+            send_wire(
+                &mut DeadlineIo::new(&mut tls, handshake_deadline, Some(&stop)),
+                &WireOut::SyncRefuse { code: "sync-yield" },
+            )?;
             return Err(LanError::new("sync-yield"));
         }
         let schema = hello.get("schema").and_then(Value::as_i64).unwrap_or(0);
         if schema > LAN_SCHEMA {
             send_wire(
-                &mut tls,
+                &mut DeadlineIo::new(&mut tls, handshake_deadline, Some(&stop)),
                 &WireOut::SyncRefuse {
                     code: "schema-newer",
                 },
@@ -305,7 +360,7 @@ impl AcceptedSync {
         }
         if schema < LAN_SCHEMA {
             send_wire(
-                &mut tls,
+                &mut DeadlineIo::new(&mut tls, handshake_deadline, Some(&stop)),
                 &WireOut::SyncRefuse {
                     code: "schema-older",
                 },
@@ -318,7 +373,10 @@ impl AcceptedSync {
             } else {
                 "schema-older"
             };
-            send_wire(&mut tls, &WireOut::SyncRefuse { code })?;
+            send_wire(
+                &mut DeadlineIo::new(&mut tls, handshake_deadline, Some(&stop)),
+                &WireOut::SyncRefuse { code },
+            )?;
             return Err(LanError::new(code));
         }
         let include_location = hello
@@ -326,38 +384,47 @@ impl AcceptedSync {
             .and_then(Value::as_bool)
             .unwrap_or(false);
         send_wire(
-            &mut tls,
+            &mut DeadlineIo::new(&mut tls, handshake_deadline, Some(&stop)),
             &WireOut::SyncHelloServer {
                 schema: LAN_SCHEMA,
                 device_id: &self.identity.device_id,
             },
         )?;
-        let remote_msg = read_json(&mut tls)?;
+        let remote_msg = read_json(&mut DeadlineIo::new(
+            &mut tls,
+            handshake_deadline,
+            Some(&stop),
+        ))?;
         if msg_type(&remote_msg) != Some("snapshot") {
             return Err(LanError::new("disconnected"));
         }
-        let remote = parse_library(remote_msg.get("library").unwrap_or(&Value::Null))?;
+        let remote = stripped(
+            &parse_library(remote_msg.get("library").unwrap_or(&Value::Null))?,
+            include_location,
+        );
         let local = stripped(&catalog.library()?, include_location);
         // A connection that has not reached a preview must not hold the
         // listener's only session. The slot is taken here, after the short
         // handshake, so a half-open socket cannot pin the next sync.
         if serving.fetch_add(1, Ordering::SeqCst) > 0 {
             serving.fetch_sub(1, Ordering::SeqCst);
-            send_wire(&mut tls, &WireOut::SyncRefuse { code: "sync-busy" })?;
+            send_wire(
+                &mut DeadlineIo::new(&mut tls, handshake_deadline, Some(&stop)),
+                &WireOut::SyncRefuse { code: "sync-busy" },
+            )?;
             return Err(LanError::new("sync-busy"));
         }
         let _serving = Serving(serving);
         send_wire(
-            &mut tls,
+            &mut DeadlineIo::new(&mut tls, handshake_deadline, Some(&stop)),
             &WireOut::Snapshot {
                 library: library_value(&local),
             },
         )?;
         stage("snapshot");
         stage("preview");
-        let _ = tls.sock.set_read_timeout(Some(PREVIEW_WAIT));
-        let _ = tls.sock.set_write_timeout(Some(PREVIEW_WAIT));
-        let choice_msg = read_json(&mut tls)?;
+        let apply_deadline = Instant::now() + PREVIEW_WAIT;
+        let choice_msg = read_json(&mut DeadlineIo::new(&mut tls, apply_deadline, Some(&stop)))?;
         stage("choices");
         if msg_type(&choice_msg) == Some("abort") {
             return Err(LanError::new(msg_code(&choice_msg, "disconnected")));
@@ -371,20 +438,44 @@ impl AcceptedSync {
         let commit = match lan_commit(&preview, &choices) {
             Ok(commit) => commit.for_responder(&preview),
             Err(_) => {
-                send_wire(&mut tls, &WireOut::Abort { code: "unresolved" })?;
+                send_wire(
+                    &mut DeadlineIo::new(&mut tls, apply_deadline, Some(&stop)),
+                    &WireOut::Abort { code: "unresolved" },
+                )?;
                 return Err(LanError::new("unresolved"));
             }
         };
-        let got = exchange_blobs(&mut tls, catalog, &commit)?;
-        let go = read_json(&mut tls)?;
+        let got = {
+            let mut io = DeadlineIo::new(&mut tls, apply_deadline, Some(&stop));
+            exchange_blobs(&mut io, catalog, &commit)?
+        };
+        let go = read_json(&mut DeadlineIo::new(&mut tls, apply_deadline, Some(&stop)))?;
         if msg_type(&go) != Some("commit-now") {
             return Err(LanError::new("disconnected"));
         }
+        if stop.load(Ordering::SeqCst) {
+            return Err(LanError::new("disconnected"));
+        }
+        if !catalog.is_authorized(&peer) {
+            let _ = send_wire(
+                &mut DeadlineIo::new(&mut tls, apply_deadline, Some(&stop)),
+                &WireOut::Failed {
+                    code: "unauthorized",
+                },
+            );
+            return Err(LanError::new("unauthorized"));
+        }
         if let Err(err) = catalog.apply(&commit, &got, include_location) {
-            let _ = send_wire(&mut tls, &WireOut::Failed { code: &err.code });
+            let _ = send_wire(
+                &mut DeadlineIo::new(&mut tls, apply_deadline, Some(&stop)),
+                &WireOut::Failed { code: &err.code },
+            );
             return Err(err);
         }
-        send_wire(&mut tls, &WireOut::Committed)?;
+        send_wire(
+            &mut DeadlineIo::new(&mut tls, apply_deadline, Some(&stop)),
+            &WireOut::Committed,
+        )?;
         Ok(())
     }
 }
@@ -402,6 +493,7 @@ pub struct ClientSync {
     pub preview: LanPreview,
     include_location: bool,
     peer: Peer,
+    stop: Arc<AtomicBool>,
 }
 
 impl std::fmt::Debug for ClientSync {
@@ -415,6 +507,7 @@ impl std::fmt::Debug for ClientSync {
 
 impl Drop for ClientSync {
     fn drop(&mut self) {
+        self.stop.store(true, Ordering::SeqCst);
         if let Some(stream) = self.stream.as_mut() {
             let _ = stream.sock.shutdown(Shutdown::Both);
         }
@@ -426,37 +519,77 @@ impl ClientSync {
         &self.peer
     }
 
+    pub fn abort_handle(&self) -> StreamAbort {
+        let sock = self.stream.as_ref().and_then(|s| s.sock.try_clone().ok());
+        StreamAbort::new(sock, self.stop.clone())
+    }
+
     pub fn finish<C: Catalog>(
         mut self,
         catalog: &mut C,
         choices: &BTreeMap<String, LanChoice>,
     ) -> Result<(), LanError> {
+        let stop = self.stop.clone();
+        if stop.load(Ordering::SeqCst) {
+            return Err(LanError::new("disconnected"));
+        }
+        if !catalog.is_authorized(&self.peer.spki) {
+            return Err(LanError::new("unauthorized"));
+        }
         let mut stream = self
             .stream
             .take()
             .ok_or_else(|| LanError::new("disconnected"))?;
+        let deadline = Instant::now() + PREVIEW_WAIT;
         let commit = match lan_commit(&self.preview, choices) {
             Ok(commit) => commit,
             Err(_) => {
-                let _ = send_wire(&mut stream, &WireOut::Abort { code: "unresolved" });
+                let _ = send_wire(
+                    &mut DeadlineIo::new(&mut stream, deadline, Some(&stop)),
+                    &WireOut::Abort { code: "unresolved" },
+                );
                 return Err(LanError::new("unresolved"));
             }
         };
         send_wire(
-            &mut stream,
+            &mut DeadlineIo::new(&mut stream, deadline, Some(&stop)),
             &WireOut::Choices {
                 choices: choices_value(choices),
             },
         )?;
-        let reply = read_json(&mut stream)?;
+        let reply = read_json(&mut DeadlineIo::new(&mut stream, deadline, Some(&stop)))?;
         if msg_type(&reply) == Some("abort") {
             return Err(LanError::new(msg_code(&reply, "unresolved")));
         }
-        let got = finish_blobs(&mut stream, catalog, &commit, &reply)?;
-        send_wire(&mut stream, &WireOut::CommitNow)?;
-        let done = read_json(&mut stream)?;
+        let got = {
+            let mut io = DeadlineIo::new(&mut stream, deadline, Some(&stop));
+            finish_blobs(&mut io, catalog, &commit, &reply)?
+        };
+        if stop.load(Ordering::SeqCst) {
+            return Err(LanError::new("disconnected"));
+        }
+        if !catalog.is_authorized(&self.peer.spki) {
+            let _ = send_wire(
+                &mut DeadlineIo::new(&mut stream, deadline, Some(&stop)),
+                &WireOut::Abort {
+                    code: "unauthorized",
+                },
+            );
+            return Err(LanError::new("unauthorized"));
+        }
+        send_wire(
+            &mut DeadlineIo::new(&mut stream, deadline, Some(&stop)),
+            &WireOut::CommitNow,
+        )?;
+        let done = read_json(&mut DeadlineIo::new(&mut stream, deadline, Some(&stop)))?;
         if msg_type(&done) != Some("committed") {
             return Err(LanError::new(msg_code(&done, "disconnected")));
+        }
+        if stop.load(Ordering::SeqCst) {
+            return Err(LanError::new("disconnected"));
+        }
+        if !catalog.is_authorized(&self.peer.spki) {
+            return Err(LanError::new("unauthorized"));
         }
         catalog.apply(&commit, &got, self.include_location)?;
         Ok(())
@@ -471,9 +604,9 @@ pub fn open_sync<C: Catalog>(
     include_location: bool,
     timeout: Duration,
 ) -> Result<ClientSync, LanError> {
+    let deadline = Instant::now() + timeout;
     let tcp = dial(address, timeout)?;
-    let _ = tcp.set_read_timeout(Some(timeout));
-    let _ = tcp.set_write_timeout(Some(timeout));
+    let stop = Arc::new(AtomicBool::new(false));
     open_sync_connected(
         catalog,
         identity,
@@ -481,6 +614,8 @@ pub fn open_sync<C: Catalog>(
         address,
         server_pin,
         include_location,
+        deadline,
+        stop,
     )
 }
 
@@ -491,6 +626,26 @@ pub fn open_sync_many<C: Catalog>(
     server_pin: [u8; 32],
     include_location: bool,
     timeout: Duration,
+) -> Result<ClientSync, LanError> {
+    open_sync_many_with_stop(
+        catalog,
+        identity,
+        addresses,
+        server_pin,
+        include_location,
+        timeout,
+        Arc::new(AtomicBool::new(false)),
+    )
+}
+
+pub fn open_sync_many_with_stop<C: Catalog>(
+    catalog: &mut C,
+    identity: &Identity,
+    addresses: &[SocketAddr],
+    server_pin: [u8; 32],
+    include_location: bool,
+    timeout: Duration,
+    stop: Arc<AtomicBool>,
 ) -> Result<ClientSync, LanError> {
     let targets: Vec<SocketAddr> = addresses
         .iter()
@@ -516,7 +671,11 @@ pub fn open_sync_many<C: Catalog>(
     let mut pending = targets;
     let mut tried: Vec<(SocketAddr, String)> = Vec::new();
     let deadline = Instant::now() + timeout;
+    let poll = Duration::from_millis(250);
     loop {
+        if stop.load(Ordering::SeqCst) {
+            return Err(LanError::new("disconnected"));
+        }
         let remaining = deadline.saturating_duration_since(Instant::now());
         let outcome = if remaining.is_zero() {
             match rx.try_recv() {
@@ -524,24 +683,23 @@ pub fn open_sync_many<C: Catalog>(
                 Err(_) => break,
             }
         } else {
-            match rx.recv_timeout(remaining) {
+            match rx.recv_timeout(remaining.min(poll)) {
                 Ok(item) => item,
-                Err(_) => match rx.try_recv() {
-                    Ok(item) => item,
-                    Err(_) => break,
-                },
+                Err(mpsc::RecvTimeoutError::Timeout) => continue,
+                Err(mpsc::RecvTimeoutError::Disconnected) => break,
             }
         };
         match outcome {
             Ok((address, stream)) => {
                 pending.retain(|item| *item != address);
+                if stop.load(Ordering::SeqCst) {
+                    return Err(LanError::new("disconnected"));
+                }
                 let left = deadline.saturating_duration_since(Instant::now());
                 if left.is_zero() {
                     tried.push((address, "timeout".to_string()));
                     break;
                 }
-                let _ = stream.set_read_timeout(Some(left));
-                let _ = stream.set_write_timeout(Some(left));
                 match open_sync_connected(
                     catalog,
                     identity,
@@ -549,8 +707,11 @@ pub fn open_sync_many<C: Catalog>(
                     address,
                     server_pin,
                     include_location,
+                    deadline,
+                    stop.clone(),
                 ) {
                     Ok(session) => return Ok(session),
+                    Err(err) if stop.load(Ordering::SeqCst) => return Err(err),
                     Err(err)
                         if matches!(err.code.as_str(), "tls" | "disconnected" | "unauthorized") =>
                     {
@@ -596,6 +757,7 @@ fn describe_tries(tries: &[(SocketAddr, String)]) -> String {
         .join("; ")
 }
 
+#[allow(clippy::too_many_arguments)]
 fn open_sync_connected<C: Catalog>(
     catalog: &mut C,
     identity: &Identity,
@@ -603,23 +765,26 @@ fn open_sync_connected<C: Catalog>(
     address: SocketAddr,
     server_pin: [u8; 32],
     include_location: bool,
+    deadline: Instant,
+    stop: Arc<AtomicBool>,
 ) -> Result<ClientSync, LanError> {
-    let mut tls = connect_tls(tcp, identity, server_pin).map_err(|err| {
-        if err.code == "pair-pin" {
-            LanError::new("unauthorized")
-        } else {
-            err
-        }
-    })?;
+    let mut tls =
+        connect_tls_until(tcp, identity, server_pin, deadline, Some(&stop)).map_err(|err| {
+            if err.code == "pair-pin" {
+                LanError::new("unauthorized")
+            } else {
+                err
+            }
+        })?;
     send_wire(
-        &mut tls,
+        &mut DeadlineIo::new(&mut tls, deadline, Some(&stop)),
         &WireOut::SyncHelloClient {
             schema: catalog.schema(),
             device_id: catalog.device_id(),
             include_location,
         },
     )?;
-    let hello = read_json(&mut tls)?;
+    let hello = read_json(&mut DeadlineIo::new(&mut tls, deadline, Some(&stop)))?;
     match msg_type(&hello) {
         Some("sync-refuse") => {
             return Err(LanError::new(msg_code(&hello, "unauthorized")));
@@ -636,23 +801,24 @@ fn open_sync_connected<C: Catalog>(
     }
     let local = stripped(&catalog.library()?, include_location);
     send_wire(
-        &mut tls,
+        &mut DeadlineIo::new(&mut tls, deadline, Some(&stop)),
         &WireOut::Snapshot {
             library: library_value(&local),
         },
     )?;
-    let remote_msg = read_json(&mut tls)?;
+    let remote_msg = read_json(&mut DeadlineIo::new(&mut tls, deadline, Some(&stop)))?;
     if msg_type(&remote_msg) == Some("sync-refuse") {
         return Err(LanError::new(msg_code(&remote_msg, "disconnected")));
     }
     if msg_type(&remote_msg) != Some("snapshot") {
         return Err(LanError::new("disconnected"));
     }
-    let remote = parse_library(remote_msg.get("library").unwrap_or(&Value::Null))?;
+    let remote = stripped(
+        &parse_library(remote_msg.get("library").unwrap_or(&Value::Null))?,
+        include_location,
+    );
     // The initiator's copy is "local" in the preview the person resolves.
     let preview = lan_preview(&local.records, &remote.records, &local.bases, &remote.bases);
-    let _ = tls.sock.set_read_timeout(Some(PREVIEW_WAIT));
-    let _ = tls.sock.set_write_timeout(Some(PREVIEW_WAIT));
     let peer_spki = server_pin;
     Ok(ClientSync {
         stream: Some(tls),
@@ -670,5 +836,6 @@ fn open_sync_connected<C: Catalog>(
             host: address.ip().to_string(),
             port: address.port(),
         },
+        stop,
     })
 }

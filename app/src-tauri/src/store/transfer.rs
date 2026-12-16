@@ -1,9 +1,11 @@
-use std::collections::HashSet;
+use std::collections::{BTreeSet, HashSet};
 
 use holdover_core::field_values;
 use rusqlite::params;
-use serde_json::{json, Value};
+use serde_json::{json, Map, Value};
+use sha2::{Digest, Sha256};
 
+use super::blobs::{decode_base64, hex_encode};
 use super::quantity::now_iso;
 use super::settings::{apply_settings, apply_weather_meta, validate_settings};
 use super::Store;
@@ -78,6 +80,21 @@ impl Store {
             }
             doc[*key] = json!(rows);
         }
+        let mut hashes = BTreeSet::new();
+        for (key, _) in crate::library::RECORD_SECTIONS {
+            if let Some(section) = doc.get(*key) {
+                collect_blob_hashes(section, &mut hashes);
+            }
+        }
+        let mut blobs = Map::new();
+        for hash in hashes {
+            if let Ok(bytes) = self.read_blob(&hash) {
+                if bytes.len() <= 32 * 1024 * 1024 && attachment_ok(&bytes) {
+                    blobs.insert(hash, json!(crate::base64_encode(&bytes)));
+                }
+            }
+        }
+        doc["blobs"] = Value::Object(blobs);
         Ok(doc)
     }
 
@@ -266,9 +283,62 @@ impl Store {
             apply_settings(&tx, settings)?;
             apply_weather_meta(&tx, settings)?;
         }
+        let mut decoded_blobs = Vec::new();
+        if let Some(blobs) = doc.get("blobs").and_then(Value::as_object) {
+            let mut total_bytes = 0usize;
+            for (hash, encoded) in blobs {
+                let text = encoded.as_str().ok_or("bad-row")?;
+                let bytes = decode_base64(text)?;
+                if bytes.len() > 32 * 1024 * 1024 || !attachment_ok(&bytes) {
+                    return Err("bad-row".into());
+                }
+                total_bytes = total_bytes.saturating_add(bytes.len());
+                if total_bytes > 256 * 1024 * 1024 {
+                    return Err("bad-row".into());
+                }
+                let actual = hex_encode(&Sha256::digest(&bytes));
+                if actual != hash.to_ascii_lowercase() {
+                    return Err("bad-row".into());
+                }
+                decoded_blobs.push((actual, bytes));
+            }
+        }
+        for (hash, bytes) in decoded_blobs {
+            let stored = self.put_blob(&bytes)?;
+            if stored != hash {
+                return Err("bad-row".into());
+            }
+        }
         tx.commit().map_err(|err| err.to_string())?;
         Ok(())
     }
+}
+
+fn collect_blob_hashes(value: &Value, found: &mut BTreeSet<String>) {
+    match value {
+        Value::Object(map) => {
+            if let Some(hash) = map.get("sha256").and_then(Value::as_str) {
+                if hash.len() == 64 && hash.bytes().all(|b| b.is_ascii_hexdigit()) {
+                    found.insert(hash.to_ascii_lowercase());
+                }
+            }
+            for nested in map.values() {
+                collect_blob_hashes(nested, found);
+            }
+        }
+        Value::Array(items) => {
+            for item in items {
+                collect_blob_hashes(item, found);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn attachment_ok(bytes: &[u8]) -> bool {
+    bytes.starts_with(b"%PDF")
+        || bytes.starts_with(b"\x89PNG\r\n\x1a\n")
+        || bytes.starts_with(&[0xFF, 0xD8, 0xFF])
 }
 
 fn strip_coordinates(value: &mut Value) {

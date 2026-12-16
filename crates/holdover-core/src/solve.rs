@@ -622,6 +622,18 @@ fn validate_shot(shot: &Shot) -> Result<()> {
             return Err(Error::Invalid("scope click parameters must be finite"));
         }
     }
+    match shot.integrator {
+        Integrator::Dopri { rtol, atol } => {
+            if !(rtol.is_finite() && rtol > 0.0 && atol.is_finite() && atol > 0.0) {
+                return Err(Error::Invalid("integrator tolerances must be positive"));
+            }
+        }
+        Integrator::Rk4 { dt } => {
+            if !(dt.is_finite() && dt > 0.0) {
+                return Err(Error::Invalid("integrator time step must be positive"));
+            }
+        }
+    }
     Ok(())
 }
 
@@ -714,6 +726,24 @@ mod tests {
         });
         let sol = solve(&zero_twist, 100.0).unwrap();
         assert_eq!(sol.points[0].sg, None);
+
+        let mut bad_rk4 = sample_shot();
+        bad_rk4.integrator = Integrator::Rk4 { dt: 0.0 };
+        assert!(matches!(solve(&bad_rk4, 100.0), Err(Error::Invalid(_))));
+        bad_rk4.integrator = Integrator::Rk4 { dt: -0.001 };
+        assert!(matches!(solve(&bad_rk4, 100.0), Err(Error::Invalid(_))));
+
+        let mut bad_dopri = sample_shot();
+        bad_dopri.integrator = Integrator::Dopri {
+            rtol: 0.0,
+            atol: 1.0e-8,
+        };
+        assert!(matches!(solve(&bad_dopri, 100.0), Err(Error::Invalid(_))));
+        bad_dopri.integrator = Integrator::Dopri {
+            rtol: 1.0e-7,
+            atol: f64::NAN,
+        };
+        assert!(matches!(solve(&bad_dopri, 100.0), Err(Error::Invalid(_))));
     }
 
     #[test]

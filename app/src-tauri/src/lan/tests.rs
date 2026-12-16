@@ -9,7 +9,7 @@ use std::time::Duration;
 use holdover_core::{LanCommit, MergeStatus, Stamped, SyncBase};
 use holdover_lan::{
     is_tailscale_ipv6, join_pair_with, open_sync, parse_offer, tailscale_hosts,
-    tailscale_ipv6_only, unix_now, SyncListener, DEFAULT_PORT,
+    tailscale_ipv6_only, unix_now, Peer, SyncListener, DEFAULT_PORT,
 };
 use rusqlite::params;
 use serde_json::{json, Value};
@@ -270,6 +270,25 @@ fn two_sqlite_libraries_merge_independent_fields_over_tls() {
     // The copy shared the first stamp. Each later save moves only its own field.
     let desk_key = desk.lan_identity().unwrap();
     let phone_key = phone.lan_identity().unwrap();
+    desk.save_peer(&Peer {
+        device_id: phone_key.device_id.clone(),
+        name: "Phone".into(),
+        spki_hex: phone_key.spki_hex.clone(),
+        spki: phone_key.spki,
+        host: "100.64.0.2".into(),
+        port: DEFAULT_PORT,
+    })
+    .unwrap();
+    phone
+        .save_peer(&Peer {
+            device_id: desk_key.device_id.clone(),
+            name: "Desk".into(),
+            spki_hex: desk_key.spki_hex.clone(),
+            spki: desk_key.spki,
+            host: "100.64.0.1".into(),
+            port: DEFAULT_PORT,
+        })
+        .unwrap();
     let desk_store = Arc::new(Mutex::new(desk));
     let phone_store = Arc::new(Mutex::new(phone));
     let listener = SyncListener::bind(desk_key.clone(), vec![phone_key.spki]).unwrap();
@@ -1295,5 +1314,174 @@ fn sync_yield_clears_reaching_without_fatal_error() {
     assert_eq!(view["code"], "");
     assert_eq!(view["message"], "");
     hub.stop();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn forgetting_a_peer_revokes_active_sync_and_blocks_apply() {
+    let dir = std::env::temp_dir().join(format!(
+        "holdover-lan-revoke-{}",
+        uuid::Uuid::new_v4().simple()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let desk = Store::open(&dir.join("desk.db")).unwrap();
+    let phone = Store::open(&dir.join("phone.db")).unwrap();
+    desk.save_rifle(&json!({"label": "Desk Rifle", "sight_height": "38 mm", "twist": "1:8"}))
+        .unwrap();
+    let desk_key = desk.lan_identity().unwrap();
+    let phone_key = phone.lan_identity().unwrap();
+    desk.save_peer(&Peer {
+        device_id: phone_key.device_id.clone(),
+        name: "Phone".into(),
+        spki_hex: phone_key.spki_hex.clone(),
+        spki: phone_key.spki,
+        host: "100.64.0.2".into(),
+        port: DEFAULT_PORT,
+    })
+    .unwrap();
+    phone
+        .save_peer(&Peer {
+            device_id: desk_key.device_id.clone(),
+            name: "Desk".into(),
+            spki_hex: desk_key.spki_hex.clone(),
+            spki: desk_key.spki,
+            host: "100.64.0.1".into(),
+            port: DEFAULT_PORT,
+        })
+        .unwrap();
+    let desk_store = Arc::new(Mutex::new(desk));
+    let phone_store = Arc::new(Mutex::new(phone));
+
+    let mut listener = SyncListener::bind(desk_key.clone(), vec![phone_key.spki]).unwrap();
+    let port = listener.port;
+    let desk_thread = desk_store.clone();
+    let server = thread::spawn(move || {
+        let mut catalog = ArcCatalog::new(desk_thread).unwrap();
+        listener
+            .serve_one(&mut catalog, Duration::from_secs(5))
+            .map_err(|err| err.code)
+    });
+
+    let addr = format!("127.0.0.1:{port}").parse().unwrap();
+    let mut catalog = ArcCatalog::new(phone_store.clone()).unwrap();
+    let session = open_sync(
+        &mut catalog,
+        &phone_key,
+        addr,
+        desk_key.spki,
+        false,
+        Duration::from_secs(5),
+    )
+    .unwrap();
+    // Forget phone on the desk side while the preview is open!
+    desk_store
+        .lock()
+        .unwrap()
+        .forget_peer(&phone_key.spki_hex)
+        .unwrap();
+    // Applying now must fail with unauthorized and must not write desk's rifle to phone.
+    let client_err = session.finish(&mut catalog, &BTreeMap::new()).unwrap_err();
+    assert_eq!(client_err.code, "unauthorized");
+    let srv_err = server.join().unwrap().unwrap_err();
+    assert_eq!(srv_err, "unauthorized");
+    assert!(
+        phone_store.lock().unwrap().export_library().unwrap()["rifles"]
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn rifle_history_snapshot_serial_never_leaks_over_lan_sync() {
+    let dir = std::env::temp_dir().join(format!(
+        "holdover-lan-hist-serial-{}",
+        uuid::Uuid::new_v4().simple()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let desk = Store::open(&dir.join("desk.db")).unwrap();
+    let phone = Store::open(&dir.join("phone.db")).unwrap();
+    let saved = desk
+        .save_rifle(&json!({
+            "label": "Sako",
+            "sight_height": "38 mm",
+            "twist": "1:8",
+            "serial": "TOP-SECRET-SERIAL",
+        }))
+        .unwrap();
+    let id = saved["id"].as_str().unwrap().to_string();
+    // Editing the rifle creates a `history` snapshot containing the previous body.
+    desk.save_rifle(&json!({
+        "id": id,
+        "label": "Sako Updated",
+        "sight_height": "40 mm",
+        "twist": "1:8",
+        "serial": "TOP-SECRET-SERIAL",
+    }))
+    .unwrap();
+
+    let desk_key = desk.lan_identity().unwrap();
+    let phone_key = phone.lan_identity().unwrap();
+    desk.save_peer(&Peer {
+        device_id: phone_key.device_id.clone(),
+        name: "Phone".into(),
+        spki_hex: phone_key.spki_hex.clone(),
+        spki: phone_key.spki,
+        host: "100.64.0.2".into(),
+        port: DEFAULT_PORT,
+    })
+    .unwrap();
+    phone
+        .save_peer(&Peer {
+            device_id: desk_key.device_id.clone(),
+            name: "Desk".into(),
+            spki_hex: desk_key.spki_hex.clone(),
+            spki: desk_key.spki,
+            host: "100.64.0.1".into(),
+            port: DEFAULT_PORT,
+        })
+        .unwrap();
+    let desk_store = Arc::new(Mutex::new(desk));
+    let phone_store = Arc::new(Mutex::new(phone));
+
+    let mut listener = SyncListener::bind(desk_key.clone(), vec![phone_key.spki]).unwrap();
+    let port = listener.port;
+    let desk_thread = desk_store.clone();
+    let server = thread::spawn(move || {
+        let mut catalog = ArcCatalog::new(desk_thread).unwrap();
+        listener
+            .serve_one(&mut catalog, Duration::from_secs(5))
+            .map_err(|err| err.code)
+    });
+
+    let addr = format!("127.0.0.1:{port}").parse().unwrap();
+    let mut catalog = ArcCatalog::new(phone_store.clone()).unwrap();
+    let session = open_sync(
+        &mut catalog,
+        &phone_key,
+        addr,
+        desk_key.spki,
+        true,
+        Duration::from_secs(5),
+    )
+    .unwrap();
+    session.finish(&mut catalog, &BTreeMap::new()).unwrap();
+    server.join().unwrap().unwrap();
+
+    let phone_guard = phone_store.lock().unwrap();
+    let phone_lib = phone_guard.lan_library().unwrap();
+    let history_rows: Vec<_> = phone_lib
+        .records
+        .iter()
+        .filter(|row| row.record.kind == "history")
+        .collect();
+    assert!(!history_rows.is_empty(), "history row should have synced");
+    for hist in history_rows {
+        assert_eq!(
+            hist.record.body["snapshot"]["serial"], "",
+            "rifle serial must never leak through history snapshots over LAN sync"
+        );
+    }
     let _ = std::fs::remove_dir_all(&dir);
 }

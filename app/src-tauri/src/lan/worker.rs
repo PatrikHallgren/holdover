@@ -6,13 +6,14 @@ use std::panic::{self, AssertUnwindSafe};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use holdover_core::LanChoice;
 use holdover_lan::{
-    decode_qr_image, is_tailscale, join_pair_with_stop, offer_qr, open_sync_many, parse_offer,
-    preview_value, sort_hosts, tailscale_hosts, tailscale_ipv6_only, unix_now, ClientSync,
-    Identity, LanError, ListenerDoor, SyncListener, DEFAULT_PORT, PREVIEW_WAIT, SYNC_HANDSHAKE,
+    decode_qr_image, is_tailscale, join_pair_with_stop, offer_qr, open_sync_many_with_stop,
+    parse_offer, preview_value, sort_hosts, tailscale_hosts, tailscale_ipv6_only, unix_now,
+    ClientSync, Identity, LanError, ListenerDoor, StreamAbort, SyncListener, DEFAULT_PORT,
+    PREVIEW_WAIT, SYNC_HANDSHAKE,
 };
 use serde_json::Value;
 
@@ -27,7 +28,106 @@ use crate::store::Store;
 /// How often startup retries the listener while Tailscale has no 100.x address.
 const LISTEN_RETRY: Duration = Duration::from_secs(2);
 
+/// How long the keeper sleeps while the listener worker is already healthy.
+const LISTEN_HEALTHY_POLL: Duration = Duration::from_secs(15);
+
+/// Minimum interval between repeated `not-tailscale` log lines.
+const NOT_TAILSCALE_LOG_COOLDOWN: Duration = Duration::from_secs(60);
+
 pub(super) const MAX_INBOUND_CONNS: usize = 8;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum StreamKind {
+    Inbound,
+    Outbound,
+}
+
+struct ActiveStream {
+    id: u64,
+    kind: StreamKind,
+    spki: Option<String>,
+    handle: StreamAbort,
+}
+
+#[derive(Clone, Default)]
+struct ActiveStreams {
+    next_id: Arc<AtomicU64>,
+    items: Arc<Mutex<Vec<ActiveStream>>>,
+}
+
+struct StreamGuard {
+    id: u64,
+    items: Arc<Mutex<Vec<ActiveStream>>>,
+}
+
+impl Drop for StreamGuard {
+    fn drop(&mut self) {
+        if let Ok(mut list) = self.items.lock() {
+            list.retain(|entry| entry.id != self.id);
+        }
+    }
+}
+
+impl ActiveStreams {
+    fn register(&self, kind: StreamKind, spki: Option<String>, handle: StreamAbort) -> StreamGuard {
+        let id = self.next_id.fetch_add(1, Ordering::SeqCst) + 1;
+        if let Ok(mut list) = self.items.lock() {
+            list.push(ActiveStream {
+                id,
+                kind,
+                spki,
+                handle,
+            });
+        }
+        StreamGuard {
+            id,
+            items: self.items.clone(),
+        }
+    }
+
+    fn abort_all(&self) {
+        let handles: Vec<StreamAbort> = self
+            .items
+            .lock()
+            .map(|list| list.iter().map(|entry| entry.handle.clone()).collect())
+            .unwrap_or_default();
+        for handle in handles {
+            handle.abort();
+        }
+    }
+
+    fn abort_kind(&self, kind: StreamKind) {
+        let handles: Vec<StreamAbort> = self
+            .items
+            .lock()
+            .map(|list| {
+                list.iter()
+                    .filter(|entry| entry.kind == kind)
+                    .map(|entry| entry.handle.clone())
+                    .collect()
+            })
+            .unwrap_or_default();
+        for handle in handles {
+            handle.abort();
+        }
+    }
+
+    fn abort_peer(&self, spki: &str) {
+        let handles: Vec<StreamAbort> = self
+            .items
+            .lock()
+            .map(|list| {
+                list.iter()
+                    .filter(|entry| entry.spki.is_none() || entry.spki.as_deref() == Some(spki))
+                    .map(|entry| entry.handle.clone())
+                    .collect()
+            })
+            .unwrap_or_default();
+        for handle in handles {
+            handle.abort();
+        }
+    }
+}
 
 pub struct LanHub {
     stop: Arc<AtomicBool>,
@@ -49,6 +149,7 @@ pub struct LanHub {
     pair_gen: Arc<AtomicU64>,
     keeper_stop: Arc<AtomicBool>,
     keeper: Option<thread::JoinHandle<()>>,
+    active_streams: ActiveStreams,
 }
 
 impl Default for LanHub {
@@ -70,6 +171,7 @@ impl Default for LanHub {
             pair_gen: Arc::new(AtomicU64::new(0)),
             keeper_stop: Arc::new(AtomicBool::new(false)),
             keeper: None,
+            active_streams: ActiveStreams::default(),
         }
     }
 }
@@ -100,13 +202,12 @@ fn keep_listener(hub: Arc<Mutex<LanHub>>, store: Arc<Mutex<Store>>) {
         .unwrap_or_else(|err| err.into_inner())
         .keeper_stop
         .clone();
-    let mut saw_tailscale = !tailscale_hosts().is_empty();
+    let mut saw_tailscale = false;
     loop {
         if keeper_stop.load(Ordering::SeqCst) {
             break;
         }
-        let tails = tailscale_hosts();
-        let up = {
+        let alive = {
             let mut guard = hub.lock().unwrap_or_else(|err| err.into_inner());
             if keeper_stop.load(Ordering::SeqCst) {
                 break;
@@ -116,14 +217,21 @@ fn keep_listener(hub: Arc<Mutex<LanHub>>, store: Arc<Mutex<Store>>) {
             }
             guard.listener_up()
         };
-        if !saw_tailscale && up {
-            if let Some(host) = tails.first() {
-                lan_log("listen", "ok", host, DEFAULT_PORT);
-                saw_tailscale = true;
+        if alive {
+            if !saw_tailscale {
+                if let Some(host) = tailscale_hosts().first() {
+                    lan_log("listen", "ok", host, DEFAULT_PORT);
+                    saw_tailscale = true;
+                }
             }
-        }
-        if !sleep_or_stop(&keeper_stop, LISTEN_RETRY) {
-            break;
+            if !sleep_or_stop(&keeper_stop, LISTEN_HEALTHY_POLL) {
+                break;
+            }
+        } else {
+            saw_tailscale = false;
+            if !sleep_or_stop(&keeper_stop, LISTEN_RETRY) {
+                break;
+            }
         }
     }
 }
@@ -176,6 +284,7 @@ impl LanHub {
 
     fn shutdown_worker(&mut self) {
         self.stop.store(true, Ordering::SeqCst);
+        self.active_streams.abort_kind(StreamKind::Inbound);
         // The accept loop notices the flag within a second and drops the
         // socket. Joining here is what frees 43720 for the next bind.
         if let Some(worker) = self.worker.take() {
@@ -195,14 +304,52 @@ impl LanHub {
     pub(super) fn abandon_sync(&self) {
         self.sync_gen.fetch_add(1, Ordering::SeqCst);
         self.dialing.store(0, Ordering::SeqCst);
+        self.active_streams.abort_kind(StreamKind::Outbound);
         let _ = self.take_session();
     }
 
     pub fn stop(&mut self) {
         self.shutdown_worker();
         self.abandon_sync();
+        self.active_streams.abort_all();
         if let Ok(mut view) = self.shared.lock() {
             *view = LanView::default();
+        }
+    }
+
+    /// Revoke a forgotten peer immediately: reload listener pins and shut down
+    /// any active inbound or outbound session involving that peer.
+    pub fn revoke_peer(&mut self, store: Arc<Mutex<Store>>, spki: &str) {
+        if let Some(door) = &self.door {
+            if let Ok(guard) = store.lock() {
+                if let (Ok(identity), Ok(pins)) = (guard.lan_identity(), guard.lan_pins()) {
+                    let _ = door.reload(identity, pins);
+                }
+            }
+        }
+        self.active_streams.abort_peer(spki);
+        let drop_preview = self
+            .session
+            .lock()
+            .ok()
+            .map(|mut slot| {
+                let matches = slot
+                    .as_ref()
+                    .is_some_and(|session| session.peer().spki_hex == spki);
+                if matches {
+                    let _ = slot.take();
+                }
+                matches
+            })
+            .unwrap_or(false);
+        if drop_preview {
+            self.sync_gen.fetch_add(1, Ordering::SeqCst);
+            if let Ok(mut view) = self.shared.lock() {
+                view.preview = None;
+                if view.mode == LanMode::Preview {
+                    view.mode = LanMode::Idle;
+                }
+            }
         }
     }
 
@@ -228,7 +375,7 @@ impl LanHub {
         }
         match self.listen(store) {
             Ok(()) => Ok(()),
-            Err(err) if err == "port-busy" => Ok(()),
+            Err(err) if err == "port-busy" || err == "no-tailscale" => Ok(()),
             Err(err) => Err(err),
         }
     }
@@ -264,6 +411,7 @@ impl LanHub {
 
     pub fn cancel(&mut self, store: Arc<Mutex<Store>>) -> Result<(), String> {
         self.abandon_sync();
+        self.active_streams.abort_all();
         let mode = self
             .shared
             .lock()
@@ -680,18 +828,27 @@ impl LanHub {
         let session_slot = self.session.clone();
         let sync_gen = self.sync_gen.clone();
         let dialing = self.dialing.clone();
+        let active_streams = self.active_streams.clone();
+        let dial_stop = Arc::new(AtomicBool::new(false));
+        let dial_guard = active_streams.register(
+            StreamKind::Outbound,
+            Some(spki.clone()),
+            StreamAbort::from_stop(dial_stop.clone()),
+        );
         thread::spawn(move || {
+            let _dial_guard = dial_guard;
             let store_for_peer = store.clone();
             let outcome = panic::catch_unwind(AssertUnwindSafe(|| {
                 let mut catalog =
                     ArcCatalog::new(store.clone()).map_err(|_| LanError::new("busy"))?;
-                open_sync_many(
+                open_sync_many_with_stop(
                     &mut catalog,
                     &identity,
                     &addresses,
                     pin,
                     include_location,
                     bound,
+                    dial_stop.clone(),
                 )
             }));
             if dialing
@@ -829,6 +986,11 @@ impl LanHub {
     pub fn sync_apply(&mut self, store: Arc<Mutex<Store>>, choices: &Value) -> Result<(), String> {
         let session = self.take_session().ok_or("lan-no-preview")?;
         let parsed = parse_choice_map(choices)?;
+        let abort_handle = session.abort_handle();
+        let peer_spki = session.peer().spki_hex.clone();
+        let stream_guard =
+            self.active_streams
+                .register(StreamKind::Outbound, Some(peer_spki), abort_handle);
         let generation = self.sync_gen.fetch_add(1, Ordering::SeqCst) + 1;
         self.applying.store(generation, Ordering::SeqCst);
         if let Ok(mut view) = self.shared.lock() {
@@ -839,6 +1001,7 @@ impl LanHub {
         let sync_gen = self.sync_gen.clone();
         let applying = self.applying.clone();
         thread::spawn(move || {
+            let _stream_guard = stream_guard;
             let _guard = ApplyGuard {
                 applying,
                 generation,
@@ -900,6 +1063,7 @@ impl LanHub {
             serving: self.serving.clone(),
             decision: self.decision.clone(),
             pair_gen: self.pair_gen.clone(),
+            active_streams: self.active_streams.clone(),
         }
     }
 }
@@ -1031,6 +1195,7 @@ struct ListenCtx {
     serving: Arc<AtomicUsize>,
     decision: Arc<Mutex<Option<bool>>>,
     pair_gen: Arc<AtomicU64>,
+    active_streams: ActiveStreams,
 }
 
 pub(super) struct InboundSlot(Arc<AtomicUsize>);
@@ -1072,14 +1237,23 @@ impl Drop for ApplyGuard {
 fn listen_loop(mut listener: SyncListener, stop: Arc<AtomicBool>, ctx: ListenCtx) {
     let active_conns = Arc::new(AtomicUsize::new(0));
     let door = listener.share();
+    let mut last_not_tailscale_log: Option<Instant> = None;
     while !stop.load(Ordering::SeqCst) {
         match listener.accept_sync(Duration::from_secs(1)) {
-            Ok(accepted) => {
+            Ok(mut accepted) => {
                 if let Some(slot) = try_acquire_inbound(&active_conns) {
+                    let conn_stop = Arc::new(AtomicBool::new(false));
+                    accepted.set_stop(conn_stop);
+                    let stream_guard = ctx.active_streams.register(
+                        StreamKind::Inbound,
+                        None,
+                        accepted.abort_handle(),
+                    );
                     let ctx = ctx.clone();
                     let door = door.clone();
                     thread::spawn(move || {
                         let _slot = slot;
+                        let _stream_guard = stream_guard;
                         serve_inbound(ctx, door, accepted);
                     });
                 } else {
@@ -1089,11 +1263,17 @@ fn listen_loop(mut listener: SyncListener, stop: Arc<AtomicBool>, ctx: ListenCtx
             Err(err) if err.code == "disconnected" => {}
             Err(err) => {
                 if err.code == "not-tailscale" {
-                    lan_log_detail("listen", "not-tailscale", "host=other port=43720");
+                    let should_log = last_not_tailscale_log
+                        .is_none_or(|prev| prev.elapsed() >= NOT_TAILSCALE_LOG_COOLDOWN);
+                    if should_log {
+                        last_not_tailscale_log = Some(Instant::now());
+                        lan_log_detail("listen", "not-tailscale", "host=other port=43720");
+                    }
                 }
             }
         }
     }
+    ctx.active_streams.abort_kind(StreamKind::Inbound);
     if let Ok(mut view) = ctx.shared.lock() {
         if view.mode == LanMode::Listen {
             view.mode = LanMode::Idle;
@@ -1113,6 +1293,7 @@ fn serve_inbound(
         serving,
         decision,
         pair_gen,
+        active_streams: _,
     } = ctx;
     let was_pair = Arc::new(AtomicBool::new(false));
     let outcome = panic::catch_unwind(AssertUnwindSafe(|| {

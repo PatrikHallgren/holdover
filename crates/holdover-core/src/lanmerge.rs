@@ -10,23 +10,19 @@ use std::collections::{BTreeMap, BTreeSet};
 use serde_json::{Map, Value};
 
 use crate::sync::{
-    is_deleted, later_time, record_label, FieldStamp, MergeStatus, SeenRevision, SyncBase,
-    SyncError, SyncRecord, BUNDLE_SCHEMA_VERSION,
+    comparable_body, is_deleted, later_time, record_label, FieldStamp, MergeStatus, SeenRevision,
+    SyncBase, SyncError, SyncRecord, BUNDLE_SCHEMA_VERSION,
 };
 
 /// LAN messages carry the same schema number as a bundle. A mismatch refuses
 /// the whole exchange.
 pub const LAN_SCHEMA: i64 = BUNDLE_SCHEMA_VERSION;
 
-const PRIVATE_KEYS: &[&str] = &[
-    "serial",
-    "latitude",
-    "longitude",
-    "grid_latitude",
-    "grid_longitude",
-    "weather_latitude",
-    "weather_longitude",
-];
+/// Only rifle serial numbers stay excluded from field-level merging.
+/// Coordinates participate in stamped field-level merging when location
+/// sharing is enabled, and are stripped from both records and bases by the
+/// wire layer before `lan_preview` when location sharing is disabled.
+const PRIVATE_KEYS: &[&str] = &["serial"];
 
 /// Chronograph sessions, groups, and history rows are appended. Their bodies
 /// are not merged field by field. Truing history lives on the profile and is
@@ -180,8 +176,8 @@ impl LanCommit {
 }
 
 /// Top-level fields, plus one field per truing-history entry.
-/// Serials and coordinates are left out. The caller puts those back from the
-/// copy that already had them.
+/// Serials are left out. Coordinates are included so field-level sync tracks
+/// coordinate edits when location sharing is enabled.
 pub fn field_values(body: &Value) -> BTreeMap<String, Value> {
     let mut out = BTreeMap::new();
     let Some(map) = body.as_object() else {
@@ -711,9 +707,7 @@ fn assemble(
     stamps: BTreeMap<String, FieldStamp>,
 ) -> Stamped {
     let mut record = local.record.clone();
-    let mut body = body_from_fields(&chosen);
-    preserve_coords(&local.record, &remote.record, &mut body);
-    record.body = body;
+    record.body = body_from_fields(&chosen);
     record.kind = local.record.kind.clone();
     record.deleted_at = None;
     let mut latest: Option<&FieldStamp> = None;
@@ -744,37 +738,6 @@ fn assemble(
 fn anchor(row: &LanRow) -> Option<SyncBase> {
     let stamped = row.local.as_ref().or(row.remote.as_ref())?;
     Some(base_from(stamped))
-}
-
-fn preserve_coords(local: &SyncRecord, remote: &SyncRecord, body: &mut Value) {
-    let Some(target) = body.as_object_mut() else {
-        return;
-    };
-    let local_obj = local.body.as_object();
-    let remote_obj = remote.body.as_object();
-    let remote_later = later_time(&remote.updated_at, &local.updated_at);
-    for &key in PRIVATE_KEYS {
-        if key == "serial" {
-            continue;
-        }
-        let lv = local_obj.and_then(|m| m.get(key));
-        let rv = remote_obj.and_then(|m| m.get(key));
-        let picked = match (lv, rv) {
-            (Some(l), Some(r)) => {
-                if remote_later {
-                    Some(r)
-                } else {
-                    Some(l)
-                }
-            }
-            (Some(l), None) => Some(l),
-            (None, Some(r)) => Some(r),
-            (None, None) => None,
-        };
-        if let Some(value) = picked {
-            target.insert(key.to_string(), value.clone());
-        }
-    }
 }
 
 fn base_from(row: &Stamped) -> SyncBase {
@@ -885,7 +848,7 @@ fn seen_hit(base: &SyncBase, remote: &SyncRecord) -> bool {
 }
 
 fn comparable(record: &SyncRecord) -> Value {
-    let mut copy = record.body.clone();
+    let mut copy = comparable_body(&record.kind, &record.body, false);
     if let Some(map) = copy.as_object_mut() {
         map.retain(|key, _| !PRIVATE_KEYS.contains(&key.as_str()));
     }
@@ -1538,7 +1501,7 @@ mod tests {
 
     #[test]
     fn field_merge_preserves_coordinates_for_both_include_location_modes() {
-        use crate::sync::merge_private;
+        use crate::sync::{merge_private, strip_private, COORD_KEYS};
 
         let ancestor = row(
             "a1",
@@ -1549,22 +1512,27 @@ mod tests {
             &[
                 ("label", "desk", 1, "2026-11-01T00:00:01.000Z"),
                 ("temperature", "desk", 1, "2026-11-01T00:00:01.000Z"),
+                ("latitude", "desk", 1, "2026-11-01T00:00:01.000Z"),
+                ("longitude", "desk", 1, "2026-11-01T00:00:01.000Z"),
             ],
         );
         let base = base_for(&ancestor);
-        // Desk edits label, keeps local coordinates.
+        // Desk edits label LATER (t=10) without touching coordinates (still at t=1).
         let desk = row(
             "a1",
             "desk",
             2,
-            "2026-11-01T00:00:02.000Z",
+            "2026-11-01T00:00:10.000Z",
             json!({"label": "Home Range", "temperature": "15 C", "latitude": 59.33, "longitude": 18.06}),
             &[
-                ("label", "desk", 2, "2026-11-01T00:00:02.000Z"),
+                ("label", "desk", 2, "2026-11-01T00:00:10.000Z"),
                 ("temperature", "desk", 1, "2026-11-01T00:00:01.000Z"),
+                ("latitude", "desk", 1, "2026-11-01T00:00:01.000Z"),
+                ("longitude", "desk", 1, "2026-11-01T00:00:01.000Z"),
             ],
         );
-        // Phone edits temperature and sends updated coordinates (include_location = true).
+        // Phone edits temperature and coordinates EARLIER (t=5) with include_location = true.
+        // Desk's later unrelated label edit must NOT clobber phone's coordinate edit.
         let phone_with_coords = row(
             "a1",
             "phone",
@@ -1574,6 +1542,8 @@ mod tests {
             &[
                 ("label", "desk", 1, "2026-11-01T00:00:01.000Z"),
                 ("temperature", "phone", 2, "2026-11-01T00:00:05.000Z"),
+                ("latitude", "phone", 2, "2026-11-01T00:00:05.000Z"),
+                ("longitude", "phone", 2, "2026-11-01T00:00:05.000Z"),
             ],
         );
         let bases = BTreeMap::from([("a1".into(), base.clone())]);
@@ -1583,6 +1553,7 @@ mod tests {
             &bases,
             &bases,
         );
+        assert_eq!(preview_incl.rows[0].status, MergeStatus::Updated);
         let commit_incl = lan_commit(&preview_incl, &BTreeMap::new()).unwrap();
         let merged_incl = merge_private(
             "atmosphere",
@@ -1595,7 +1566,52 @@ mod tests {
         assert_eq!(merged_incl["latitude"], json!(60.12));
         assert_eq!(merged_incl["longitude"], json!(19.25));
 
-        // Phone sends stripped coordinates (include_location = false): local coords must survive.
+        // Concurrent coordinate edits on both sides surface as explicit field conflicts.
+        let desk_coord_edit = row(
+            "a1",
+            "desk",
+            2,
+            "2026-11-01T00:00:10.000Z",
+            json!({"label": "Range", "temperature": "15 C", "latitude": 58.0, "longitude": 18.06}),
+            &[
+                ("label", "desk", 1, "2026-11-01T00:00:01.000Z"),
+                ("temperature", "desk", 1, "2026-11-01T00:00:01.000Z"),
+                ("latitude", "desk", 2, "2026-11-01T00:00:10.000Z"),
+                ("longitude", "desk", 1, "2026-11-01T00:00:01.000Z"),
+            ],
+        );
+        let phone_coord_edit = row(
+            "a1",
+            "phone",
+            2,
+            "2026-11-01T00:00:05.000Z",
+            json!({"label": "Range", "temperature": "15 C", "latitude": 60.12, "longitude": 18.06}),
+            &[
+                ("label", "desk", 1, "2026-11-01T00:00:01.000Z"),
+                ("temperature", "desk", 1, "2026-11-01T00:00:01.000Z"),
+                ("latitude", "phone", 2, "2026-11-01T00:00:05.000Z"),
+                ("longitude", "desk", 1, "2026-11-01T00:00:01.000Z"),
+            ],
+        );
+        let conflict_preview = lan_preview(&[desk_coord_edit], &[phone_coord_edit], &bases, &bases);
+        assert_eq!(conflict_preview.rows[0].status, MergeStatus::Conflict);
+        assert!(conflict_preview.rows[0]
+            .conflicts
+            .iter()
+            .any(|c| c.field == "latitude"));
+
+        // When include_location = false, both wire copies and bases strip coordinates,
+        // and merge_private restores local coordinates on apply.
+        let mut desk_stripped = desk.clone();
+        strip_private("atmosphere", &mut desk_stripped.record.body, false);
+        desk_stripped
+            .fields
+            .retain(|k, _| !COORD_KEYS.contains(&k.as_str()));
+        let mut stripped_base = base.clone();
+        stripped_base
+            .fields
+            .retain(|k, _| !COORD_KEYS.contains(&k.as_str()));
+        let stripped_bases = BTreeMap::from([("a1".into(), stripped_base)]);
         let phone_stripped = row(
             "a1",
             "phone",
@@ -1608,11 +1624,12 @@ mod tests {
             ],
         );
         let preview_strip = lan_preview(
-            std::slice::from_ref(&desk),
+            &[desk_stripped],
             &[phone_stripped],
-            &bases,
-            &bases,
+            &stripped_bases,
+            &stripped_bases,
         );
+        assert_eq!(preview_strip.rows[0].status, MergeStatus::Updated);
         let commit_strip = lan_commit(&preview_strip, &BTreeMap::new()).unwrap();
         let merged_strip = merge_private(
             "atmosphere",
