@@ -361,11 +361,19 @@ pub fn pbr_fixed(shot: &Shot, vital_diameter_m: f64) -> Result<Pbr> {
     }
     let radius = vital_diameter_m * 0.5;
     let bore = solve::solve_zero(shot)?.bore_angle_rad;
-    let mut samples = sample_path(shot, bore, 800.0)?;
-    if crossing(&samples, 0, -radius, true).is_none()
-        && crossing(&samples, 0, radius, false).is_none()
-    {
-        samples = sample_path(shot, bore, 1600.0)?;
+    let min_limit = shot
+        .zero_range_m
+        .filter(|zero| zero.is_finite() && *zero > 0.0)
+        .map(|zero| (zero + PBR_STEP_M * 4.0).max(800.0))
+        .unwrap_or(800.0);
+    let mut samples = sample_path(shot, bore, min_limit)?;
+    let (probe_apex, _, _) = apex(&samples);
+    let missing_pbr = crossing(&samples, 0, -radius, true).is_none()
+        && crossing(&samples, 0, radius, false).is_none();
+    let missing_far_zero = crossing(&samples, probe_apex, 0.0, true).is_none()
+        && samples.last().is_some_and(|(_, y)| *y > 0.0);
+    if missing_pbr || missing_far_zero {
+        samples = sample_path(shot, bore, (min_limit * 2.0).max(1600.0))?;
     }
     let (apex_index, ordinate_range_m, ordinate_m) = apex(&samples);
     Ok(finish_pbr(
@@ -741,28 +749,115 @@ pub fn combine_offsets(
 }
 
 fn fit_multiplier(shot: &Shot, observations: &[(f64, f64)]) -> Result<DragFit> {
-    let scale = root_scale(
-        1.0,
-        |scale| {
-            let mut sum = 0.0;
-            for (range, observed) in observations {
-                sum += elevation_of(shot, None, Some(scale), *range)? - observed;
-            }
-            Ok(sum)
-        },
-        1.0e-5,
-    )?;
-    let mut total = 0.0;
+    let scale = if observations.len() == 1 {
+        let (range, observed) = observations[0];
+        root_scale(
+            1.0,
+            |scale| Ok(elevation_of(shot, None, Some(scale), range)? - observed),
+            1.0e-5,
+        )?
+    } else {
+        minimize_scale_sse(shot, observations)?
+    };
+    let mut sq_sum = 0.0;
     for (range, observed) in observations {
-        total += elevation_of(shot, None, Some(scale), *range)? - observed;
+        let err = elevation_of(shot, None, Some(scale), *range)? - observed;
+        sq_sum += err * err;
     }
-    let mean_residual = total / observations.len() as f64;
-    Ok(drag_fit(scale, mean_residual, vec![full_band(scale)]))
+    let rms_residual = (sq_sum / observations.len() as f64).sqrt();
+    Ok(drag_fit(scale, rms_residual, vec![full_band(scale)]))
+}
+
+fn minimize_scale_sse(shot: &Shot, observations: &[(f64, f64)]) -> Result<f64> {
+    let mut grid = Vec::new();
+    let mut value = 0.35;
+    for _ in 0..22 {
+        grid.push(value);
+        value *= 1.12;
+        if value > 2.8 {
+            break;
+        }
+    }
+    if grid.last().copied().unwrap_or(0.0) < 2.8 {
+        grid.push(2.8);
+    }
+
+    let eval = |scale: f64| -> Result<(f64, bool, bool)> {
+        let mut sq = 0.0;
+        let mut all_pos = true;
+        let mut all_neg = true;
+        for (range, observed) in observations {
+            let err = elevation_of(shot, None, Some(scale), *range)? - observed;
+            if !err.is_finite() {
+                return Err(Error::Invalid("fitted elevation is not finite"));
+            }
+            sq += err * err;
+            if err <= 0.0 {
+                all_pos = false;
+            }
+            if err >= 0.0 {
+                all_neg = false;
+            }
+        }
+        Ok((sq, all_pos, all_neg))
+    };
+
+    let mut valid = Vec::new();
+    for sample in grid {
+        match eval(sample) {
+            Ok((sq, all_pos, all_neg)) => valid.push((sample, sq, all_pos, all_neg)),
+            Err(Error::RangeNotReached { .. }) => continue,
+            Err(err) => return Err(err),
+        }
+    }
+    if valid.len() < 2 {
+        return Err(Error::Invalid(
+            "the observation is outside the range this load can be fitted to",
+        ));
+    }
+    // Reject observations that lie strictly above or below every valid scale in [0.35, 2.8].
+    if valid.iter().all(|item| item.2) || valid.iter().all(|item| item.3) {
+        return Err(Error::Invalid(
+            "the observation is outside the range this load can be fitted to",
+        ));
+    }
+    let best_idx = valid
+        .iter()
+        .enumerate()
+        .min_by(|(_, a), (_, b)| a.1.total_cmp(&b.1))
+        .map(|(idx, _)| idx)
+        .unwrap_or(0);
+    let mut a = valid[best_idx.saturating_sub(1)].0;
+    let mut b = valid[(best_idx + 1).min(valid.len() - 1)].0;
+    let inv_phi = (5.0_f64.sqrt() - 1.0) * 0.5;
+    let mut c = b - inv_phi * (b - a);
+    let mut d = a + inv_phi * (b - a);
+    let mut fc = eval(c)?.0;
+    let mut fd = eval(d)?.0;
+    for _ in 0..45 {
+        if (b - a).abs() < 1.0e-7 {
+            break;
+        }
+        if fc < fd {
+            b = d;
+            d = c;
+            fd = fc;
+            c = b - inv_phi * (b - a);
+            fc = eval(c)?.0;
+        } else {
+            a = c;
+            c = d;
+            fc = fd;
+            d = a + inv_phi * (b - a);
+            fd = eval(d)?.0;
+        }
+    }
+    Ok(0.5 * (a + b))
 }
 
 fn fit_bands(shot: &Shot, observations: &[(f64, f64)]) -> Result<DragFit> {
     let mut fitted = Vec::new();
-    let mut residual_sum = 0.0;
+    let mut sq_sum = 0.0;
     for (range, observed) in observations {
         let target = *observed;
         let scale = root_scale(
@@ -770,7 +865,8 @@ fn fit_bands(shot: &Shot, observations: &[(f64, f64)]) -> Result<DragFit> {
             |scale| Ok(elevation_of(shot, None, Some(scale), *range)? - target),
             1.0e-5,
         )?;
-        residual_sum += elevation_of(shot, None, Some(scale), *range)? - target;
+        let err = elevation_of(shot, None, Some(scale), *range)? - target;
+        sq_sum += err * err;
         let solved = {
             let mut trial = shot.clone();
             trial.bore_angle_rad = None;
@@ -805,7 +901,7 @@ fn fit_bands(shot: &Shot, observations: &[(f64, f64)]) -> Result<DragFit> {
     let scale = fitted.last().map(|item| item.1).unwrap_or(1.0);
     Ok(drag_fit(
         scale,
-        residual_sum / observations.len() as f64,
+        (sq_sum / observations.len() as f64).sqrt(),
         pieces,
     ))
 }
@@ -999,5 +1095,37 @@ mod tests {
         assert!(vertical_mv_spread_m(&shot, 300.0, 800.0).is_err());
         assert!(vertical_mv_spread_m(&shot, 300.0, 900.0).is_err());
         assert!(vertical_mv_spread_m(&shot, 300.0, 5.0).is_ok());
+    }
+
+    #[test]
+    fn pbr_fixed_samples_past_long_zero_range() {
+        let mut shot = sample_shot(850.0);
+        shot.zero_range_m = Some(1000.0);
+        let result = pbr_fixed(&shot, 0.25).unwrap();
+        let far_zero = result.far_zero_m.expect("1000 m zero should be found");
+        assert!(
+            (far_zero - 1000.0).abs() < 2.0,
+            "expected far zero near 1000 m, got {far_zero}"
+        );
+        assert!((result.optimal_zero_m - far_zero).abs() < 1e-6);
+    }
+
+    #[test]
+    fn drag_multiplier_fit_reports_non_cancelling_residual() {
+        let shot = sample_shot(820.0);
+        let e400 = solve::solve(&shot, 400.0).unwrap().points[0].elevation.rad;
+        let e600 = solve::solve(&shot, 600.0).unwrap().points[0].elevation.rad;
+        // Perturb in opposite directions (+1.5 mrad at 400 m, -1.5 mrad at 600 m).
+        let fit = true_drag(
+            &shot,
+            &[(400.0, e400 + 0.0015), (600.0, e600 - 0.0015)],
+            DragMode::Multiplier,
+        )
+        .unwrap();
+        assert!(
+            fit.residual_rad > 0.0005,
+            "opposite residuals must not cancel to zero: got {}",
+            fit.residual_rad
+        );
     }
 }

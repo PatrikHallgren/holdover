@@ -22,7 +22,11 @@ export function esc(value) {
 
 export function csvCell(value) {
   let text = value == null ? "" : String(value);
-  if (/^[=+\-@]/.test(text) && !/^[+-]?(?:\d+(?:\.\d+)?|\.\d+)$/.test(text)) {
+  const trimmed = text.replace(/^[\x00-\x20]+/, "");
+  const isBareNumber = /^[+-]?(?:\d+(?:\.\d+)?|\.\d+)$/.test(text);
+  if (
+    (/^[\t\r\n]/.test(text) || (/^[=+\-@]/.test(trimmed) && !(trimmed.length === text.length && isBareNumber)))
+  ) {
     text = `'${text}`;
   }
   return /[",\r\n]/.test(text) ? `"${text.replace(/"/g, '""')}"` : text;
@@ -141,11 +145,24 @@ export function figureSign(hold) {
   return (hold && hold.direction) ? "" : (sign === "+" ? "" : sign);
 }
 
-export function isoAgeSeconds(text) {
-  const match = String(text).match(/^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2}):(\d{2})Z$/);
+export function isoAgeSeconds(text, nowMs = Date.now()) {
+  const match = String(text ?? "").match(
+    /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2}):(\d{2})(?:\.(\d{1,9}))?Z$/,
+  );
   if (!match) return NaN;
-  const utc = Date.UTC(Number(match[1]), Number(match[2]) - 1, Number(match[3]), Number(match[4]), Number(match[5]), Number(match[6]));
-  return Math.max(0, Math.floor((Date.now() - utc) / 1000));
+  const year = Number(match[1]);
+  const month = Number(match[2]);
+  const day = Number(match[3]);
+  const hour = Number(match[4]);
+  const minute = Number(match[5]);
+  const second = Number(match[6]);
+  if (month < 1 || month > 12 || day < 1 || day > 31 || hour > 23 || minute > 59 || second > 59) {
+    return NaN;
+  }
+  const ms = match[7] ? Number(match[7].slice(0, 3).padEnd(3, "0")) : 0;
+  const utc = Date.UTC(year, month - 1, day, hour, minute, second, ms);
+  if (!Number.isFinite(utc)) return NaN;
+  return Math.max(0, Math.floor((nowMs - utc) / 1000));
 }
 
 export function errorText(error) {

@@ -272,18 +272,28 @@ pub fn bind_listener_ip(ip: Ipv4Addr, preferred: u16) -> Result<(TcpListener, u1
     Err(LanError::new("disconnected"))
 }
 
-/// Prefer binding directly to the local Tailscale IPv4 address when one is
-/// present, falling back to `0.0.0.0` if Tailscale is not up yet.
+/// Bind directly to the local Tailscale IPv4 address. Refuses to fall back to
+/// `0.0.0.0` when Tailscale is unavailable so the sync port is never exposed
+/// on arbitrary interfaces.
 pub fn bind_tailscale_listener(preferred: u16) -> Result<(TcpListener, u16), LanError> {
-    if let Some(ip) = tailscale_hosts()
-        .first()
-        .and_then(|host| host.parse::<Ipv4Addr>().ok())
-    {
+    bind_tailscale_from(&tailscale_hosts(), preferred)
+}
+
+fn bind_tailscale_from(hosts: &[String], preferred: u16) -> Result<(TcpListener, u16), LanError> {
+    let mut found_ip = false;
+    for host in hosts {
+        let Ok(ip) = host.parse::<Ipv4Addr>() else {
+            continue;
+        };
+        found_ip = true;
         if let Ok(bound) = bind_listener_ip(ip, preferred) {
             return Ok(bound);
         }
     }
-    bind_listener(preferred)
+    if !found_ip {
+        return Err(LanError::new("no-tailscale"));
+    }
+    Err(LanError::new("disconnected"))
 }
 
 fn bind_one(ip: Ipv4Addr, port: u16) -> Option<TcpListener> {
@@ -361,5 +371,11 @@ mod tests {
             std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST)
         );
         assert_ne!(port, 0);
+    }
+
+    #[test]
+    fn bind_tailscale_refuses_wildcard_when_tailscale_is_absent() {
+        let err = super::bind_tailscale_from(&[], 0).unwrap_err();
+        assert_eq!(err.code, "no-tailscale");
     }
 }

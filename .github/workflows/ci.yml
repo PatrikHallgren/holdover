@@ -32,6 +32,10 @@ jobs:
         run: cargo build --release --workspace
       - name: Clippy
         run: cargo clippy --workspace --all-targets -- -D warnings
+      - name: Install cargo-audit
+        uses: taiki-e/install-action@cargo-audit
+      - name: Dependency audit
+        run: cargo audit
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"

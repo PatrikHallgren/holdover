@@ -16,7 +16,10 @@ use holdover_core::{is_deleted, LanCommit, Stamped, SyncBase, SyncRecord, LAN_SC
 use crate::tls::LanError;
 
 pub use pair::{join_pair, join_pair_with, join_pair_with_stop, PairWait, Pending};
-pub use sync::{open_sync, open_sync_many, AcceptedSync, ClientSync, ListenerDoor, SyncListener};
+pub use sync::{
+    open_sync, open_sync_many, open_sync_many_with_stop, AcceptedSync, ClientSync, ListenerDoor,
+    StreamAbort, SyncListener,
+};
 pub use wire::preview_value;
 
 pub const PREVIEW_WAIT: Duration = Duration::from_secs(600);
@@ -34,6 +37,11 @@ pub trait Catalog {
     fn device_id(&self) -> &str;
     fn library(&self) -> Result<Library, LanError>;
     fn blob(&self, hash: &str) -> Result<Option<Vec<u8>>, LanError>;
+    /// Re-check whether the remote peer's SPKI pin is still paired immediately
+    /// before committing changes. Defaults to true for in-memory test catalogs.
+    fn is_authorized(&self, _peer_spki: &[u8; 32]) -> bool {
+        true
+    }
     fn apply(
         &mut self,
         commit: &LanCommit,

@@ -605,7 +605,9 @@ pub fn detect_blobs(
 ) -> Vec<ImagePoint> {
     let width = raster.width;
     let height = raster.height;
-    let pixels = (width as usize).saturating_mul(height as usize);
+    let Some(pixels) = (width as usize).checked_mul(height as usize) else {
+        return Vec::new();
+    };
     if raster.gray.len() < pixels || width == 0 || height == 0 {
         return Vec::new();
     }
@@ -686,6 +688,18 @@ pub fn detect_blobs(
     found
 }
 
+fn validate_raster(raster: &Raster) -> Result<()> {
+    let expected = (raster.width as usize)
+        .checked_mul(raster.height as usize)
+        .ok_or(Error::Invalid("the raster dimensions overflow"))?;
+    if raster.width == 0 || raster.height == 0 || raster.gray.len() < expected {
+        return Err(Error::Invalid(
+            "the raster buffer is smaller than its dimensions",
+        ));
+    }
+    Ok(())
+}
+
 pub fn rectified_rectangle(
     source: &Raster,
     homography: &Homography,
@@ -693,6 +707,7 @@ pub fn rectified_rectangle(
     height_mm: f64,
     pixels_per_mm: f64,
 ) -> Result<Rectified> {
+    validate_raster(source)?;
     if !width_mm.is_finite()
         || !height_mm.is_finite()
         || !pixels_per_mm.is_finite()
@@ -902,7 +917,7 @@ pub fn synthetic_scene() -> SyntheticScene {
         })
         .collect();
     let mut rgba = vec![255u8; (width as usize) * (height as usize) * 4];
-    for pixel in rgba.chunks_exact_mut(4) {
+    for pixel in rgba.as_chunks_mut::<4>().0 {
         pixel[3] = 255;
     }
     for index in 0..4 {
@@ -1806,7 +1821,9 @@ fn hole_radius_px(homography: &Homography, centre: PlaneMm, radius_mm: f64) -> f
 }
 
 fn rgba_to_gray(rgba: &[u8]) -> Vec<u8> {
-    rgba.chunks_exact(4)
+    rgba.as_chunks::<4>()
+        .0
+        .iter()
         .map(|pixel| {
             let value = 0.2126 * f64::from(pixel[0])
                 + 0.7152 * f64::from(pixel[1])
@@ -2021,5 +2038,31 @@ mod tests {
         )
         .is_err());
         assert!(group_stats(&valid_holes, valid_poa, 0.0, MeasureMode::Centres, 0.1).is_ok());
+    }
+
+    #[test]
+    fn rectified_rectangle_rejects_short_raster_buffer_without_panicking() {
+        let short = Raster {
+            width: 100,
+            height: 100,
+            gray: vec![255u8; 10],
+        };
+        let corners_px = [
+            ImagePoint { x: 0.0, y: 0.0 },
+            ImagePoint { x: 100.0, y: 0.0 },
+            ImagePoint { x: 100.0, y: 100.0 },
+            ImagePoint { x: 0.0, y: 100.0 },
+        ];
+        let corners_mm = [
+            PlaneMm { x: 0.0, y: 100.0 },
+            PlaneMm { x: 100.0, y: 100.0 },
+            PlaneMm { x: 100.0, y: 0.0 },
+            PlaneMm { x: 0.0, y: 0.0 },
+        ];
+        let h = homography(corners_px, corners_mm).unwrap();
+        assert!(matches!(
+            rectified_rectangle(&short, &h, 100.0, 100.0, 1.0),
+            Err(Error::Invalid(_))
+        ));
     }
 }

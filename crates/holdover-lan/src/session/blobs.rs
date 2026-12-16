@@ -8,7 +8,7 @@ use serde_json::Value;
 
 use super::wire::{msg_code, msg_type, send_wire, BlobChunkIn, WireOut};
 use super::Catalog;
-use crate::tls::{read_json, sha256_hex, ClientStream, LanError, ServerStream};
+use crate::tls::{read_json, sha256_hex, LanError};
 
 /// Maximum raw size of a single synced attachment (matches bundle MAX_ENTRY).
 const MAX_BLOB_BYTES: usize = 32 * 1024 * 1024;
@@ -172,8 +172,8 @@ pub(super) fn recv_blobs_with_limits<R: Read>(
     Ok(out)
 }
 
-pub(super) fn exchange_blobs<C: Catalog>(
-    stream: &mut ServerStream,
+pub(super) fn exchange_blobs<C: Catalog, S: Read + Write>(
+    stream: &mut S,
     catalog: &C,
     commit: &LanCommit,
 ) -> Result<Vec<(String, Vec<u8>)>, LanError> {
@@ -193,8 +193,8 @@ pub(super) fn exchange_blobs<C: Catalog>(
     Ok(got)
 }
 
-pub(super) fn finish_blobs<C: Catalog>(
-    stream: &mut ClientStream,
+pub(super) fn finish_blobs<C: Catalog, S: Read + Write>(
+    stream: &mut S,
     catalog: &C,
     commit: &LanCommit,
     first: &Value,

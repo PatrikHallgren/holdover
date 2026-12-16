@@ -13,7 +13,10 @@ mod transfer;
 #[cfg(test)]
 mod tests;
 
-pub(crate) use blobs::{decode_base64, hex_encode, secure_temp_dir, write_temp_file};
+pub(crate) use blobs::{
+    decode_base64, decode_base64_limit, ensure_private_dir, ensure_private_file, hex_encode,
+    secure_temp_dir, write_private_file, write_temp_file,
+};
 pub use quantity::now_iso;
 pub(crate) use quantity::{atmosphere_from_form, stored_atmosphere, text_or};
 pub(crate) use records::optional_live;
@@ -148,13 +151,25 @@ pub enum DocumentOpenSource {
 impl Store {
     pub fn open(path: &Path) -> Result<Self, String> {
         if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent).map_err(|err| err.to_string())?;
+            ensure_private_dir(parent)?;
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            if !path.exists() {
+                let _ = fs::OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .mode(0o600)
+                    .open(path);
+            }
         }
         let conn = Connection::open(path).map_err(|err| err.to_string())?;
         conn.busy_timeout(Duration::from_secs(5))
             .map_err(|err| err.to_string())?;
         conn.pragma_update(None, "journal_mode", "WAL")
             .map_err(|err| err.to_string())?;
+        tighten_db_files(path);
         let version: i64 = conn
             .query_row("PRAGMA user_version", [], |row| row.get(0))
             .map_err(|err| err.to_string())?;
@@ -335,4 +350,14 @@ impl Store {
             .map_err(|err| err.to_string())?;
         Ok(())
     }
+}
+
+fn tighten_db_files(path: &Path) {
+    ensure_private_file(path);
+    let mut wal = path.as_os_str().to_os_string();
+    wal.push("-wal");
+    ensure_private_file(Path::new(&wal));
+    let mut shm = path.as_os_str().to_os_string();
+    shm.push("-shm");
+    ensure_private_file(Path::new(&shm));
 }

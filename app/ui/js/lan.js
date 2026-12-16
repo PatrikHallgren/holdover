@@ -143,11 +143,15 @@ export function lanPairCard(view, nowSec, deps) {
   return `<section class="ho-pair" aria-labelledby="lan-qr-title"><h2 id="lan-qr-title">${esc(t("lan-qr"))}</h2>${expiry}${alert}${picture}${fallback}</section>`;
 }
 
+function own(obj, key) {
+  return obj != null && Object.prototype.hasOwnProperty.call(obj, key) ? obj[key] : undefined;
+}
+
 export function lanChoiceReady(row, lanChoices) {
-  const choice = (lanChoices || {})[row.id];
+  const choice = own(lanChoices, row.id);
   if (!choice) return false;
   if ((row.conflicts || []).length) {
-    return (row.conflicts || []).every((field) => choice.fields && choice.fields[field.field]);
+    return (row.conflicts || []).every((field) => !!own(choice.fields, field.field));
   }
   return !!choice.choice;
 }
@@ -227,11 +231,11 @@ export function lanMain(state, deps) {
   }
   const body = rows.map((row) => {
     const conflicts = row.conflicts || [];
-    const choice = lanChoices[row.id] || {};
+    const choice = own(lanChoices, row.id) || {};
     let controls = "";
     if (row.status === "conflict" && conflicts.length) {
       controls = conflicts.map((field) => {
-        const picked = choice.fields && choice.fields[field.field];
+        const picked = own(choice.fields, field.field);
         return `<div><span>${esc(field.field)}</span>
           <button type="button" data-lan-field="${esc(field.field)}" data-id="${esc(row.id)}" data-side="mine" aria-pressed="${picked === "mine"}">${esc(t("sync-keep-mine"))}: ${esc(field.local)}</button>
           <button type="button" data-lan-field="${esc(field.field)}" data-id="${esc(row.id)}" data-side="theirs" aria-pressed="${picked === "theirs"}">${esc(t("sync-take-theirs"))}: ${esc(field.remote)}</button>

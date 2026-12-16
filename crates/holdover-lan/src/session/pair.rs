@@ -14,8 +14,9 @@ use super::{accept_one, socket_for, stream_is_tailscale, Peer, PREVIEW_WAIT, PRE
 use crate::discover::bind_listener;
 use crate::identity::{make_offer, pin_from_hex, Identity, Offer};
 use crate::tls::{
-    accept_tls_until, connect_tls, ct_eq, hex_encode, peer_spki_of, read_json,
-    read_json_limit_until, read_json_poll, server_config, token_hash, LanError, ServerStream,
+    accept_tls_until, connect_tls_until, ct_eq, hex_encode, peer_spki_of, read_json,
+    read_json_limit_until, read_json_poll, server_config, token_hash, DeadlineIo, LanError,
+    ServerStream,
 };
 
 /// Polling slice while awaiting a remote pairing decision so cancel exits promptly.
@@ -363,7 +364,17 @@ pub fn join_pair_with_stop(
         if stop.load(Ordering::SeqCst) {
             return Err(LanError::new("disconnected"));
         }
-        match pair_on_stream(stream, identity, offer, pin, &host, stop, &mut progress) {
+        let handshake_deadline = Instant::now() + remaining.min(Duration::from_secs(4));
+        match pair_on_stream(
+            stream,
+            identity,
+            offer,
+            pin,
+            &host,
+            handshake_deadline,
+            stop,
+            &mut progress,
+        ) {
             Ok(peer) => return Ok(peer),
             Err(err) if stop.load(Ordering::SeqCst) => return Err(err),
             Err(err) if matches!(err.code.as_str(), "tls" | "pair-pin" | "disconnected") => {
@@ -375,28 +386,28 @@ pub fn join_pair_with_stop(
     Err(last)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn pair_on_stream(
     stream: TcpStream,
     identity: &Identity,
     offer: &Offer,
     pin: [u8; 32],
     host: &str,
+    handshake_deadline: Instant,
     stop: &AtomicBool,
     progress: &mut impl FnMut(&str),
 ) -> Result<Peer, LanError> {
     if stop.load(Ordering::SeqCst) {
         return Err(LanError::new("disconnected"));
     }
-    // The handshake is short. The wait after the hello is the other person
-    // reading the request and pressing Accept.
-    let _ = stream.set_read_timeout(Some(Duration::from_secs(4)));
-    let _ = stream.set_write_timeout(Some(Duration::from_secs(4)));
-    let mut tls = connect_tls(stream, identity, pin)?;
+    // The handshake is short and bounded by one absolute deadline. The wait
+    // after the hello is the other person reading the request and pressing Accept.
+    let mut tls = connect_tls_until(stream, identity, pin, handshake_deadline, Some(stop))?;
     if stop.load(Ordering::SeqCst) {
         return Err(LanError::new("disconnected"));
     }
     send_wire(
-        &mut tls,
+        &mut DeadlineIo::new(&mut tls, handshake_deadline, Some(stop)),
         &WireOut::PairHello {
             token: &offer.token,
             schema: LAN_SCHEMA,
@@ -406,7 +417,6 @@ fn pair_on_stream(
         },
     )?;
     let await_deadline = Instant::now() + PREVIEW_WAIT;
-    let _ = tls.sock.set_write_timeout(Some(PREVIEW_WAIT));
     progress("awaiting");
     let reply = read_json_poll(&mut tls, await_deadline, PAIR_POLL, stop)?;
     if stop.load(Ordering::SeqCst) {
@@ -430,12 +440,10 @@ fn pair_on_stream(
             "schema-older"
         }));
     }
-    let remaining = await_deadline.saturating_duration_since(Instant::now());
-    if remaining.is_zero() {
-        return Err(LanError::new("disconnected"));
-    }
-    let _ = tls.sock.set_write_timeout(Some(remaining));
-    send_wire(&mut tls, &WireOut::PairAck)?;
+    send_wire(
+        &mut DeadlineIo::new(&mut tls, await_deadline, Some(stop)),
+        &WireOut::PairAck,
+    )?;
     Ok(Peer {
         device_id: reply
             .get("device_id")

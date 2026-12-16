@@ -11,6 +11,7 @@ import {
 } from "./js/units.js";
 import {
   call, downloadBase64, downloadPng, downloadSvg, downloadText, readFileBase64,
+  styledSvgClone,
 } from "./js/io.js";
 import {
   lanChoiceReady as lanChoiceReadyFor, lanErrorCode, lanExpiryLine as lanExpiryLineFor,
@@ -63,11 +64,11 @@ let lanCode = "";
 let lanHost = "";
 let lanName = "";
 let lanInclude = false;
-let lanChoices = {};
+let lanChoices = Object.create(null);
 let lanTimer = 0;
 let bundlePreview = null;
-let bundleBytes = "";
-let bundleChoices = {};
+let bundleToken = "";
+let bundleChoices = Object.create(null);
 let bundleMessage = "";
 let bundleDetail = "";
 let bundleError = false;
@@ -147,7 +148,7 @@ let recoilResult = null;
 let compareIds = [];
 let compareReady = false;
 let compareEffects = null;
-let compareForm = { rangeSi: null, windSi: null, direction: "9oc" };
+let compareForm = { rangeSi: null, windSi: null, direction: "9oc", latitude: "59.33 deg", azimuth: "90 deg", cant: "0 deg" };
 let compareResult = null;
 let compareError = "";
 let compareTimer = 0;
@@ -164,6 +165,14 @@ let truingSeq = 0;
 let chronoSeq = 0;
 let lanSeq = 0;
 
+function own(map, key) {
+  return map != null && Object.prototype.hasOwnProperty.call(map, key) ? map[key] : undefined;
+}
+
+function emptyDict() {
+  return Object.create(null);
+}
+
 function clearDerivedCaches() {
   card = null;
   chartData = null;
@@ -172,6 +181,13 @@ function clearDerivedCaches() {
   truingPreview = null;
   impactData = null;
   compareResult = null;
+  recoilResult = null;
+  solveSeq += 1;
+}
+
+async function refreshLibrary() {
+  boot = await call("bootstrap");
+  clearDerivedCaches();
 }
 
 function t(key) {
@@ -247,6 +263,10 @@ async function refresh() {
 
 function render() {
   window.clearInterval(weatherTimer);
+  if (page !== "solve") {
+    window.clearTimeout(solveTimer);
+    solveSeq += 1;
+  }
   if (lanTimer && (page !== "sync" || syncTab !== "phone")) {
     window.clearInterval(lanTimer);
     lanTimer = 0;
@@ -594,6 +614,7 @@ async function useWeather(pressureUsed) {
   });
   try {
     boot = await call("apply_weather", { body });
+    clearDerivedCaches();
     render();
   } catch (error) {
     weatherKind = "offline";
@@ -610,6 +631,7 @@ async function useWind() {
   if (!weatherOffer || weatherOffer.wind_speed_mps == null) return;
   try {
     boot = await call("apply_weather", { body: { accept_wind: true, wind_speed_mps: weatherOffer.wind_speed_mps } });
+    clearDerivedCaches();
     render();
   } catch (error) {
     weatherKind = "offline";
@@ -2458,7 +2480,7 @@ async function saveEquipment() {
     const saved = await call(command, { body });
     selectedId = saved.id;
     equipNotice = saved.warning ? `${t("saved")} ${saved.warning}` : t("saved");
-    boot = await call("bootstrap");
+    await refreshLibrary();
     render();
   } catch (error) {
     if (msg) msg.textContent = String(error);
@@ -2471,7 +2493,7 @@ async function deleteEquipment() {
     await call("delete_record", { kind: equipKind === "groups" ? "group" : equipKind, id: selectedId });
     selectedId = "";
     equipDraft = false;
-    boot = await call("bootstrap");
+    await refreshLibrary();
     render();
   } catch (error) {
     const msg = document.getElementById("equip-msg");
@@ -2630,7 +2652,7 @@ async function commitLibrary(policy) {
   try {
     await call("import_library", { document: restoreDoc, commit: true, policy });
     restoreDoc = null;
-    boot = await call("bootstrap");
+    await refreshLibrary();
     render();
   } catch (error) {
     const preview = document.getElementById("restore-preview");
@@ -2724,7 +2746,7 @@ function syncVisibleRows(rows) {
 
 function syncRowHtml(row) {
   const choices = (row.choices || []).map((choice) => {
-    const pressed = bundleChoices[row.id] === choice;
+    const pressed = own(bundleChoices, row.id) === choice;
     return `<button type="button" data-bundle-choice="${esc(choice)}" data-id="${esc(row.id)}" aria-pressed="${pressed}" title="${esc(t("sync-choice-tip"))}">${esc(choiceLabel(choice))}</button>`;
   }).join("");
   const actions = choices ? `<span class="ho-seg">${choices}</span>` : "";
@@ -2759,7 +2781,7 @@ function choiceLabel(choice) {
 
 function bundleConflictsOpen() {
   const rows = (bundlePreview && bundlePreview.rows) || [];
-  return rows.some((row) => row.status === "conflict" && !bundleChoices[row.id]);
+  return rows.some((row) => row.status === "conflict" && !own(bundleChoices, row.id));
 }
 
 function bundleHasWork() {
@@ -2768,7 +2790,7 @@ function bundleHasWork() {
 }
 
 function bundleCanApply() {
-  return !!(bundlePreview && bundleBytes && bundleHasWork() && !bundleConflictsOpen());
+  return !!(bundlePreview && bundleToken && bundleHasWork() && !bundleConflictsOpen());
 }
 
 function explainBundle(error) {
@@ -2783,6 +2805,8 @@ function explainBundle(error) {
   else if (text.includes("bundle-keep-both")) message = t("sync-keep-both-refused");
   else if (text.includes("bundle-missing-pdf")) message = t("sync-missing-pdf");
   else if (text.includes("bundle-duplicate")) message = t("sync-duplicate");
+  else if (text.includes("bundle-too-large")) message = t("sync-too-large");
+  else if (text.includes("bundle-changed")) message = t("sync-changed");
   else if (text.includes("bundle-bad")) message = t("sync-bad");
   if (message) return { message, detail: "" };
   return { message: t("sync-failed"), detail: text && text !== t("sync-failed") ? text : "" };
@@ -2812,7 +2836,8 @@ function bindSync() {
       const id = button.dataset.id;
       bundleChoices[id] = button.dataset.bundleChoice;
       render();
-      const next = document.querySelector(`[data-bundle-choice="${bundleChoices[id]}"][data-id="${CSS.escape(id)}"]`);
+      const picked = own(bundleChoices, id);
+      const next = document.querySelector(`[data-bundle-choice="${picked}"][data-id="${CSS.escape(id)}"]`);
       if (next) next.focus();
     });
   });
@@ -2886,6 +2911,8 @@ async function exportBundle() {
   showBundleStatus();
 }
 
+const BUNDLE_UPLOAD_CHUNK = 4 * 1024 * 1024;
+
 async function previewBundleFile(event) {
   const file = event.target.files && event.target.files[0];
   if (!file) return;
@@ -2894,16 +2921,24 @@ async function previewBundleFile(event) {
   bundleMessage = t("sync-reading");
   showBundleStatus();
   try {
-    bundleBytes = await readFileBase64(file);
-    bundleChoices = {};
-    bundlePreview = await call("preview_bundle", { bytesBase64: bundleBytes });
+    const started = await call("stage_bundle_begin");
+    const token = started && started.token;
+    if (!token) throw new Error("bundle-corrupt");
+    for (let offset = 0; offset < file.size; offset += BUNDLE_UPLOAD_CHUNK) {
+      const slice = file.slice(offset, offset + BUNDLE_UPLOAD_CHUNK);
+      const chunkBase64 = await readFileBase64(slice);
+      await call("stage_bundle_chunk", { token, chunkBase64 });
+    }
+    bundleToken = token;
+    bundleChoices = emptyDict();
+    bundlePreview = await call("preview_staged_bundle", { token });
     bundleMessage = "";
     const conflicts = bundlePreview.counts && Number(bundlePreview.counts.conflict || 0);
     syncFilter = conflicts ? "conflict" : "all";
   } catch (error) {
     bundlePreview = null;
-    bundleBytes = "";
-    bundleChoices = {};
+    bundleToken = "";
+    bundleChoices = emptyDict();
     setBundleError(error);
   }
   render();
@@ -2914,14 +2949,19 @@ async function applyBundle() {
   bundleError = false;
   bundleDetail = "";
   try {
-    await call("import_bundle", { bytesBase64: bundleBytes, resolutions: bundleChoices });
+    await call("import_staged_bundle", { token: bundleToken, resolutions: bundleChoices });
     bundlePreview = null;
-    bundleBytes = "";
-    bundleChoices = {};
+    bundleToken = "";
+    bundleChoices = emptyDict();
     bundleMessage = t("sync-applied");
-    boot = await call("bootstrap");
+    await refreshLibrary();
     render();
   } catch (error) {
+    if (errorText(error).includes("bundle-changed")) {
+      bundlePreview = null;
+      bundleToken = "";
+      bundleChoices = emptyDict();
+    }
     setBundleError(error);
     render();
   }
@@ -3068,9 +3108,14 @@ function bindLan() {
   document.querySelectorAll("[data-lan-field]").forEach((button) => {
     button.addEventListener("click", () => {
       const id = button.dataset.id;
-      const current = lanChoices[id] || { choice: "fields", fields: {} };
+      const existing = Object.prototype.hasOwnProperty.call(lanChoices, id) ? lanChoices[id] : undefined;
+      const current = existing && typeof existing === "object"
+        ? existing
+        : { choice: "fields", fields: Object.create(null) };
       current.choice = "fields";
-      current.fields = current.fields || {};
+      if (!current.fields || Object.getPrototypeOf(current.fields) !== null) {
+        current.fields = Object.assign(Object.create(null), current.fields || {});
+      }
       current.fields[button.dataset.lanField] = button.dataset.side;
       lanChoices[id] = current;
       render();
@@ -3097,10 +3142,15 @@ async function pollLan() {
     if (seq !== lanSeq || page !== "sync" || syncTab !== "phone") return;
     const stamp = JSON.stringify(next);
     if (stamp === lanStamp) return;
+    const prevMessage = lan && lan.message;
     lanStamp = stamp;
     if (next.code || next.message || next.mode === "joining" || next.mode === "paired") lanHold = null;
     lan = lanMergeStatus(next, lanHold);
     if (!lanName) lanName = next.name || "";
+    if (next.message === "applied" && prevMessage !== "applied" && typeof refreshLibrary === "function") {
+      await refreshLibrary();
+      if (seq !== lanSeq || page !== "sync" || syncTab !== "phone") return;
+    }
     render();
   } catch (error) {
     if (seq !== lanSeq || page !== "sync" || syncTab !== "phone") return;
@@ -3139,13 +3189,17 @@ async function lanUsePhoto(file) {
 async function lanAct(body) {
   const seq = ++lanSeq;
   try {
-    if (body.action === "sync-begin" || body.action === "sync-apply") lanChoices = body.action === "sync-begin" ? {} : lanChoices;
+    if (body.action === "sync-begin" || body.action === "sync-apply") lanChoices = body.action === "sync-begin" ? Object.create(null) : lanChoices;
     const next = await call("lan_act", { body });
     if (seq !== lanSeq) return;
     if (next && next.code && body.action === "decode-qr") return;
     if (next && (next.code || next.message || next.mode === "joining" || next.mode === "paired")) lanHold = null;
     lan = lanMergeStatus(next, lanHold);
     lanStamp = JSON.stringify(next);
+    if (next && next.message === "applied" && typeof refreshLibrary === "function") {
+      await refreshLibrary();
+      if (seq !== lanSeq) return;
+    }
     render();
   } catch (error) {
     if (seq !== lanSeq) return;
@@ -3201,9 +3255,17 @@ function cycleChip(chip) {
   let index = cycle.indexOf(input.dataset.unit);
   if (index < 0) index = 0;
   const next = cycle[(index + 1) % cycle.length];
-  let si = Number(input.dataset.si);
-  if (!Number.isFinite(si)) {
-    const parsed = parseLocal(input.dataset.text || input.value, dim, input.dataset.unit);
+  const isDirty = input.dataset.dirty === "1";
+  const rawSi = input.dataset.si;
+  const hasSi = rawSi != null && String(rawSi).trim() !== "" && Number.isFinite(Number(rawSi));
+  let si = NaN;
+  if (isDirty) {
+    const parsed = parseLocal(input.value, dim, input.dataset.unit);
+    si = parsed ? parsed.si : NaN;
+  } else if (hasSi) {
+    si = Number(rawSi);
+  } else {
+    const parsed = parseLocal(input.value || input.dataset.text || "", dim, input.dataset.unit);
     si = parsed ? parsed.si : NaN;
   }
   input.dataset.unit = next;
@@ -3213,6 +3275,8 @@ function cycleChip(chip) {
     input.value = formatLocal(si, dim, next);
     input.dataset.text = input.value;
     input.dataset.dirty = "1";
+  } else if (isDirty) {
+    input.dataset.si = "";
   }
   if (input.id === "target_speed") {
     moving.speedUnit = next;
@@ -3358,12 +3422,14 @@ function effects() {
 
 function scheduleSolve(delay) {
   window.clearTimeout(solveTimer);
+  solveSeq += 1;
   solveTimer = window.setTimeout(runSolve, delay);
 }
 
 async function runSolve() {
   const hold = document.getElementById("hold");
   if (!hold || page !== "solve") return;
+  const seq = ++solveSeq;
   const bad = ["range", "wind_speed", "wind_direction", "inclination", "temperature", "pressure", "humidity", "altitude", "target_speed", "latitude", "azimuth", "cant"]
     .map((id) => document.getElementById(id))
     .find((input) => input && fieldIsInvalid(input));
@@ -3374,7 +3440,6 @@ async function runSolve() {
     paintSolve();
     return;
   }
-  const seq = ++solveSeq;
   try {
     const body = solveBody();
     if (!body.profile_id) {
@@ -4039,7 +4104,7 @@ async function runApplyZero(confirm) {
     body.confirm = confirm;
     pbrPreview = await call("apply_zero", { body });
     if (confirm) {
-      boot = await call("bootstrap");
+      await refreshLibrary();
       pbrPreview = null;
       render();
       return;
@@ -4220,7 +4285,7 @@ async function runTruing(confirm) {
     if (seq !== truingSeq) return;
     truingPreview = preview;
     if (confirm) {
-      boot = await call("bootstrap");
+      await refreshLibrary();
       if (seq !== truingSeq) return;
       render();
       return;
@@ -4248,7 +4313,7 @@ async function runTruingHistory(action, historyId) {
           await call("truing", { body: { profile_id: profile && profile.id, action, history_id: historyId, confirm: true } });
           if (applySeq !== truingSeq) return;
           truingPreview = null;
-          boot = await call("bootstrap");
+          await refreshLibrary();
           if (applySeq !== truingSeq) return;
           render();
         } catch (error) {
@@ -4262,7 +4327,7 @@ async function runTruingHistory(action, historyId) {
     await call("truing", { body: { profile_id: profile.id, action, history_id: historyId, confirm: true } });
     if (seq !== truingSeq) return;
     truingPreview = null;
-    boot = await call("bootstrap");
+    await refreshLibrary();
     if (seq !== truingSeq) return;
     render();
   } catch (error) {
@@ -4311,6 +4376,18 @@ function bindChrono() {
     const node = document.getElementById(id);
     if (node) node.addEventListener("click", () => runChrono(id));
   });
+  ["chrono-shots", "chrono-temperature", "chrono-load"].forEach((id) => {
+    const node = document.getElementById(id);
+    if (node) {
+      const invalidate = () => {
+        chronoResult = null;
+        const resultHost = document.getElementById("chrono-result");
+        if (resultHost) resultHost.innerHTML = "";
+      };
+      node.addEventListener("input", invalidate);
+      node.addEventListener("change", invalidate);
+    }
+  });
 }
 
 async function runChrono(id) {
@@ -4333,7 +4410,7 @@ async function runChrono(id) {
       if (seq !== chronoSeq) return;
       chronoResult = result;
       if (save) {
-        boot = await call("bootstrap");
+        await refreshLibrary();
         if (seq !== chronoSeq) return;
       }
       render();
@@ -4350,7 +4427,7 @@ async function runChrono(id) {
         confirm: true,
       } });
       if (seq !== chronoSeq) return;
-      boot = await call("bootstrap");
+      await refreshLibrary();
       if (seq !== chronoSeq) return;
       if (msg) msg.textContent = t("saved");
       render();
@@ -4365,7 +4442,7 @@ async function runChrono(id) {
     } });
     if (seq !== chronoSeq) return;
     if (apply) {
-      boot = await call("bootstrap");
+      await refreshLibrary();
       if (seq !== chronoSeq) return;
     }
     if (msg) msg.textContent = `${t("chrono-slope")} ${Number(fit.slope_mps_per_c).toFixed(3)} m/s/°C · R² ${Number(fit.r_squared).toFixed(3)} · n ${fit.n}`;
@@ -4726,7 +4803,7 @@ async function saveReticle() {
     reticleNotice = t("editor-saved");
     reticleState.id = saved.id;
     reticleState.draft = null;
-    boot = await call("bootstrap");
+    await refreshLibrary();
     render();
   } catch (error) {
     reticleNotice = String(error);
@@ -5075,7 +5152,7 @@ async function saveTarget() {
     targetNotice = t("target-saved");
     targetPick = stored.id;
     targetDraft = null;
-    boot = await call("bootstrap");
+    await refreshLibrary();
     render();
   } catch (error) {
     targetNotice = String(error);
@@ -5132,7 +5209,7 @@ async function saveSvgTarget() {
     targetNotice = t("svg-saved");
     targetPick = stored.id;
     targetDraft = null;
-    boot = await call("bootstrap");
+    await refreshLibrary();
     render();
   } catch (error) {
     targetNotice = String(error);
@@ -5152,7 +5229,7 @@ document.addEventListener("click", (event) => {
   if (!button) return;
   if (button.id === "impact-svg") {
     const svg = document.querySelector("#impact-body svg");
-    if (svg) downloadText("holdover-impact.svg", new XMLSerializer().serializeToString(svg), "image/svg+xml");
+    if (svg) downloadText("holdover-impact.svg", new XMLSerializer().serializeToString(styledSvgClone(svg)), "image/svg+xml");
   } else {
     downloadPng("holdover-impact.png", "#impact-body svg");
   }
@@ -5196,6 +5273,11 @@ function compareHtml() {
       ${effect("cant", "effect-cant")}
       ${effect("aerodynamic_jump", "effect-jump")}
     </div>
+    <div id="compare-extra" class="${flags.coriolis || flags.cant ? "" : "hidden"}">
+      ${flags.coriolis ? qtyField("compare-latitude", t("latitude"), compareForm.latitude || "59.33 deg", "deg", "angle") : ""}
+      ${flags.coriolis ? qtyField("compare-azimuth", t("azimuth"), compareForm.azimuth || "90 deg", "deg", "angle") : ""}
+      ${flags.cant ? qtyField("compare-cant", t("cant"), compareForm.cant || "0 deg", "deg", "angle") : ""}
+    </div>
     <p class="ho-hint">${esc(boot.spin_provenance || "")}</p>
     <p class="ho-hint">${esc(t("jump-note"))}</p>`;
   return frame({ rail, main: `<div id="compare-result"></div>`, railLabel: t("nav-compare") });
@@ -5216,8 +5298,21 @@ function bindCompare() {
   });
   document.querySelectorAll("[data-compare-effect]").forEach((box) => {
     box.addEventListener("change", () => {
-      compareFlags()[box.dataset.compareEffect] = box.checked;
-      scheduleCompare(0);
+      const name = box.dataset.compareEffect;
+      compareFlags()[name] = box.checked;
+      rememberCompareNumbers();
+      if (name === "coriolis" || name === "cant") {
+        render();
+      } else {
+        scheduleCompare(0);
+      }
+    });
+  });
+  ["compare-latitude", "compare-azimuth", "compare-cant"].forEach((id) => {
+    const node = document.getElementById(id);
+    if (node) node.addEventListener("input", () => {
+      rememberCompareNumbers();
+      scheduleCompare(150);
     });
   });
   const direction = document.getElementById("compare-direction");
@@ -5244,6 +5339,12 @@ function rememberCompareNumbers() {
       wind.dataset.si = String(parsed.si);
     }
   }
+  const lat = document.getElementById("compare-latitude");
+  if (lat) compareForm.latitude = `${lat.value} ${lat.dataset.unit || "deg"}`.trim();
+  const az = document.getElementById("compare-azimuth");
+  if (az) compareForm.azimuth = `${az.value} ${az.dataset.unit || "deg"}`.trim();
+  const cant = document.getElementById("compare-cant");
+  if (cant) compareForm.cant = `${cant.value} ${cant.dataset.unit || "deg"}`.trim();
 }
 
 function scheduleCompare(delay) {
@@ -5253,7 +5354,8 @@ function scheduleCompare(delay) {
 
 function compareBody() {
   const air = boot.settings.current_air || {};
-  return {
+  const flags = compareFlags();
+  const body = {
     profile_ids: compareIds.slice(0, 6),
     range: qtyPayload("compare-range"),
     wind_speed: qtyPayload("compare-wind"),
@@ -5266,9 +5368,17 @@ function compareBody() {
       humidity: typeof air.humidity === "string" ? air.humidity : (air.humidity_text || "0%"),
       altitude: air.altitude || { text: "0 m", unit: "m" },
     },
-    effects: compareFlags(),
+    effects: flags,
     angular: boot.settings.angular || "mrad",
   };
+  if (flags.coriolis) {
+    body.latitude = qtyPayload("compare-latitude") || storedQuantity(compareForm.latitude || "59.33 deg", "deg");
+    body.azimuth = qtyPayload("compare-azimuth") || storedQuantity(compareForm.azimuth || "90 deg", "deg");
+  }
+  if (flags.cant) {
+    body.cant = qtyPayload("compare-cant") || storedQuantity(compareForm.cant || "0 deg", "deg");
+  }
+  return body;
 }
 
 async function runCompare() {
@@ -5457,7 +5567,7 @@ async function saveDocument() {
     const saved = await call("save_document", { body });
     docId = saved.id;
     docNotice = t("saved");
-    boot = await call("bootstrap");
+    await refreshLibrary();
     render();
   } catch (error) {
     if (msg) msg.textContent = String(error);
@@ -5480,7 +5590,7 @@ async function archiveDocument() {
   try {
     await call("delete_record", { kind: "document", id: docId });
     docId = "";
-    boot = await call("bootstrap");
+    await refreshLibrary();
     render();
   } catch (error) {
     const msg = document.getElementById("doc-msg");
@@ -5561,7 +5671,7 @@ function bindLogMv() {
       if (!chrono || !window.confirm(t("chrono-mv-confirm"))) return;
       try {
         await call("chrono_session", { body: { op: "set_mv", confirm: true, load_id: chrono.load_id, mean_mps: chrono.mean_mps, temperature_c: chrono.temperature_c } });
-        boot = await call("bootstrap");
+        await refreshLibrary();
         equipNotice = t("saved");
         render();
       } catch (error) {
@@ -5604,7 +5714,7 @@ function bindArchive() {
     button.addEventListener("click", async () => {
       try {
         await call("restore_record", { kind: button.dataset.restoreKind, id: button.dataset.restoreId });
-        boot = await call("bootstrap");
+        await refreshLibrary();
         render();
       } catch (error) {
         window.alert(String(error));
@@ -5616,7 +5726,7 @@ function bindArchive() {
       if (!window.confirm(t("history-confirm"))) return;
       try {
         await call("restore_history", { id: button.dataset.history });
-        boot = await call("bootstrap");
+        await refreshLibrary();
         render();
       } catch (error) {
         window.alert(String(error));
@@ -5852,7 +5962,7 @@ async function useCaptureAir(refresh) {
   rememberCaptureFields();
   try {
     await call("solve", { body: solveBody() });
-    boot = await call("bootstrap");
+    await refreshLibrary();
     if (refresh !== false) {
       captureError = false;
       captureNote = t("capture-air-used");
@@ -6157,7 +6267,7 @@ function groupBody() {
     target_id: state.targetId,
     notes: state.notes,
     keep_location: state.keepLocation,
-    threshold: Number(state.threshold) || 90,
+    threshold: (String(state.threshold ?? "").trim() !== "" && Number.isFinite(Number(state.threshold))) ? Number(state.threshold) : 90,
   };
   if (state.id) body.id = state.id;
   if (state.keepLocation && state.latitude != null) body.latitude = state.latitude;
@@ -6465,7 +6575,7 @@ async function saveGroup() {
     const saved = await call("save_group", { body: groupBody() });
     groupView = groupFromRecord(saved);
     groupState().notice = t("saved");
-    boot = await call("bootstrap");
+    await refreshLibrary();
     render();
   } catch (error) {
     groupState().error = groupError(error);

@@ -150,10 +150,21 @@ pub(super) fn stripped(library: &Library, include_location: bool) -> Library {
             copy
         })
         .collect();
-    Library {
-        records,
-        bases: library.bases.clone(),
-    }
+    let bases = if include_location {
+        library.bases.clone()
+    } else {
+        library
+            .bases
+            .iter()
+            .map(|(id, base)| {
+                let mut copy = base.clone();
+                copy.fields
+                    .retain(|key, _| !holdover_core::COORD_KEYS.contains(&key.as_str()));
+                (id.clone(), copy)
+            })
+            .collect()
+    };
+    Library { records, bases }
 }
 
 pub(super) fn library_value(library: &Library) -> Value {

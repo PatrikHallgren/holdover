@@ -64,6 +64,15 @@ impl Catalog for ArcCatalog {
         }
     }
 
+    fn is_authorized(&self, peer_spki: &[u8; 32]) -> bool {
+        let Ok(guard) = self.store.lock() else {
+            return false;
+        };
+        guard
+            .lan_pins()
+            .is_ok_and(|pins| pins.iter().any(|pin| pin == peer_spki))
+    }
+
     fn apply(
         &mut self,
         commit: &LanCommit,
@@ -219,15 +228,15 @@ impl Store {
         let mut stamped = Vec::new();
         for record in records {
             let mut fields = self.field_stamps_public(&record.id)?;
-            if fields.is_empty() {
-                let stamp = FieldStamp {
-                    updated_at: record.updated_at.clone(),
-                    device_id: record.device_id.clone(),
-                    revision: record.revision,
-                };
-                for key in field_values(&record.body).keys() {
-                    fields.insert(key.clone(), stamp.clone());
-                }
+            let fallback = FieldStamp {
+                updated_at: record.updated_at.clone(),
+                device_id: record.device_id.clone(),
+                revision: record.revision,
+            };
+            for key in field_values(&record.body).keys() {
+                fields
+                    .entry(key.clone())
+                    .or_insert_with(|| fallback.clone());
             }
             stamped.push(Stamped { record, fields });
         }
@@ -290,13 +299,48 @@ impl Store {
                 &record.body,
                 include_location,
             );
+            let mut existing_coord_stamps = BTreeMap::new();
+            if !include_location {
+                let mut stmt = tx
+                    .prepare(
+                        "SELECT field, updated_at, device_id, revision FROM field_rev WHERE record_id = ?1",
+                    )
+                    .map_err(|err| err.to_string())?;
+                let rows = stmt
+                    .query_map(params![record.id], |row| {
+                        Ok((
+                            row.get::<_, String>(0)?,
+                            FieldStamp {
+                                updated_at: row.get(1)?,
+                                device_id: row.get(2)?,
+                                revision: row.get(3)?,
+                            },
+                        ))
+                    })
+                    .map_err(|err| err.to_string())?;
+                for row in rows {
+                    let (field, stamp) = row.map_err(|err| err.to_string())?;
+                    if holdover_core::COORD_KEYS.contains(&field.as_str()) {
+                        existing_coord_stamps.insert(field, stamp);
+                    }
+                }
+            }
             bundle::upsert_record(&tx, &record)?;
             tx.execute(
                 "DELETE FROM field_rev WHERE record_id = ?1",
                 params![record.id],
             )
             .map_err(|err| err.to_string())?;
-            for (field, stamp) in &write.fields {
+            let mut merged_fields = write.fields.clone();
+            if !include_location {
+                let body_keys = field_values(&record.body);
+                for (field, stamp) in existing_coord_stamps {
+                    if body_keys.contains_key(&field) {
+                        merged_fields.entry(field).or_insert(stamp);
+                    }
+                }
+            }
+            for (field, stamp) in &merged_fields {
                 tx.execute(
                     "INSERT INTO field_rev (record_id, field, updated_at, device_id, revision)
                      VALUES (?1, ?2, ?3, ?4, ?5)",

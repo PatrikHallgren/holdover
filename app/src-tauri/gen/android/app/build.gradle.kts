@@ -58,10 +58,8 @@ android {
             }
         }
         getByName("release") {
-            signingConfig = if (hasReleaseKey) {
-                signingConfigs.getByName("release")
-            } else {
-                signingConfigs.getByName("debug")
+            if (hasReleaseKey) {
+                signingConfig = signingConfigs.getByName("release")
             }
             isMinifyEnabled = false
             proguardFiles(
@@ -107,3 +105,15 @@ dependencies {
 }
 
 apply(from = file("tauri.build.gradle.kts"))
+
+gradle.taskGraph.whenReady {
+    val wantsRelease = allTasks.any { task ->
+        task.name.contains("Release", ignoreCase = false) &&
+            (task.name.startsWith("assemble") || task.name.startsWith("bundle") || task.name.startsWith("package"))
+    }
+    if (wantsRelease && !hasReleaseKey) {
+        throw org.gradle.api.GradleException(
+            "Android release build requires keystore.properties; refusing to fall back to debug signing."
+        )
+    }
+}

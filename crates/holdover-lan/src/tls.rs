@@ -78,7 +78,7 @@ pub fn hex_encode(bytes: &[u8]) -> String {
 }
 
 pub fn hex_decode(text: &str) -> Result<Vec<u8>, LanError> {
-    if text.len() % 2 != 0 || !text.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+    if !text.len().is_multiple_of(2) || !text.bytes().all(|byte| byte.is_ascii_hexdigit()) {
         return Err(LanError::new("pair-invalid"));
     }
     let mut out = Vec::with_capacity(text.len() / 2);
@@ -256,19 +256,165 @@ fn set_deadline_timeout(sock: &std::net::TcpStream, deadline: Instant) -> Result
     Ok(())
 }
 
+pub trait DeadlineStream: Read + Write {
+    fn socket(&self) -> &std::net::TcpStream;
+}
+
+impl DeadlineStream for ServerStream {
+    fn socket(&self) -> &std::net::TcpStream {
+        &self.sock
+    }
+}
+
+impl DeadlineStream for ClientStream {
+    fn socket(&self) -> &std::net::TcpStream {
+        &self.sock
+    }
+}
+
+/// Wraps a TLS stream so every read/write/flush respects one absolute `Instant`
+/// deadline and an optional cancellation flag polled in short slices.
+pub struct DeadlineIo<'a, S: DeadlineStream> {
+    stream: &'a mut S,
+    deadline: Instant,
+    stop: Option<&'a AtomicBool>,
+    poll: Duration,
+}
+
+impl<'a, S: DeadlineStream> DeadlineIo<'a, S> {
+    pub fn new(stream: &'a mut S, deadline: Instant, stop: Option<&'a AtomicBool>) -> Self {
+        Self {
+            stream,
+            deadline,
+            stop,
+            poll: Duration::from_millis(250),
+        }
+    }
+
+    fn slice_timeout(&self) -> std::io::Result<Duration> {
+        if self.stop.is_some_and(|flag| flag.load(Ordering::SeqCst)) {
+            return Err(std::io::Error::new(ErrorKind::TimedOut, "cancelled"));
+        }
+        let remaining = self.deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err(std::io::Error::new(ErrorKind::TimedOut, "deadline"));
+        }
+        Ok(if self.stop.is_some() {
+            remaining.min(self.poll)
+        } else {
+            remaining
+        })
+    }
+}
+
+impl<S: DeadlineStream> Read for DeadlineIo<'_, S> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        loop {
+            let slice = self.slice_timeout()?;
+            let _ = self.stream.socket().set_read_timeout(Some(slice));
+            match self.stream.read(buf) {
+                Ok(n) => return Ok(n),
+                Err(err) if err.kind() == ErrorKind::Interrupted => continue,
+                Err(err)
+                    if self.stop.is_some()
+                        && matches!(err.kind(), ErrorKind::TimedOut | ErrorKind::WouldBlock) =>
+                {
+                    continue;
+                }
+                Err(err) => return Err(err),
+            }
+        }
+    }
+}
+
+impl<S: DeadlineStream> Write for DeadlineIo<'_, S> {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        loop {
+            let slice = self.slice_timeout()?;
+            let _ = self.stream.socket().set_write_timeout(Some(slice));
+            match self.stream.write(buf) {
+                Ok(n) => return Ok(n),
+                Err(err) if err.kind() == ErrorKind::Interrupted => continue,
+                Err(err)
+                    if self.stop.is_some()
+                        && matches!(err.kind(), ErrorKind::TimedOut | ErrorKind::WouldBlock) =>
+                {
+                    continue;
+                }
+                Err(err) => return Err(err),
+            }
+        }
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        loop {
+            let slice = self.slice_timeout()?;
+            let _ = self.stream.socket().set_write_timeout(Some(slice));
+            match self.stream.flush() {
+                Ok(()) => return Ok(()),
+                Err(err) if err.kind() == ErrorKind::Interrupted => continue,
+                Err(err)
+                    if self.stop.is_some()
+                        && matches!(err.kind(), ErrorKind::TimedOut | ErrorKind::WouldBlock) =>
+                {
+                    continue;
+                }
+                Err(err) => return Err(err),
+            }
+        }
+    }
+}
+
+fn set_slice_timeout(
+    sock: &std::net::TcpStream,
+    deadline: Instant,
+    stop: Option<&AtomicBool>,
+) -> Result<(), LanError> {
+    if stop.is_some_and(|flag| flag.load(Ordering::SeqCst)) {
+        return Err(LanError::new("disconnected"));
+    }
+    let remaining = deadline.saturating_duration_since(Instant::now());
+    if remaining.is_zero() {
+        return Err(LanError::new("disconnected"));
+    }
+    let slice = if stop.is_some() {
+        remaining.min(Duration::from_millis(250))
+    } else {
+        remaining
+    };
+    let _ = sock.set_read_timeout(Some(slice));
+    let _ = sock.set_write_timeout(Some(slice));
+    Ok(())
+}
+
 pub fn accept_tls_until(
     tcp: std::net::TcpStream,
     config: Arc<ServerConfig>,
     deadline: Instant,
 ) -> Result<ServerStream, LanError> {
+    accept_tls_until_stop(tcp, config, deadline, None)
+}
+
+pub fn accept_tls_until_stop(
+    tcp: std::net::TcpStream,
+    config: Arc<ServerConfig>,
+    deadline: Instant,
+    stop: Option<&AtomicBool>,
+) -> Result<ServerStream, LanError> {
     let conn = ServerConnection::new(config).map_err(|_| LanError::new("tls"))?;
     let mut stream = StreamOwned::new(conn, tcp);
     while stream.conn.is_handshaking() {
         while stream.conn.wants_write() {
-            set_deadline_timeout(&stream.sock, deadline)?;
+            set_slice_timeout(&stream.sock, deadline, stop)?;
             match stream.conn.write_tls(&mut stream.sock) {
                 Ok(_) => {}
                 Err(err) if err.kind() == ErrorKind::Interrupted => continue,
+                Err(err)
+                    if stop.is_some()
+                        && matches!(err.kind(), ErrorKind::TimedOut | ErrorKind::WouldBlock) =>
+                {
+                    continue;
+                }
                 Err(err) if matches!(err.kind(), ErrorKind::TimedOut | ErrorKind::WouldBlock) => {
                     return Err(LanError::new("disconnected"));
                 }
@@ -279,7 +425,7 @@ pub fn accept_tls_until(
             break;
         }
         if stream.conn.wants_read() {
-            set_deadline_timeout(&stream.sock, deadline)?;
+            set_slice_timeout(&stream.sock, deadline, stop)?;
             match stream.conn.read_tls(&mut stream.sock) {
                 Ok(0) => return Err(LanError::new("tls")),
                 Ok(_) => {
@@ -289,6 +435,12 @@ pub fn accept_tls_until(
                         .map_err(|_| LanError::new("tls"))?;
                 }
                 Err(err) if err.kind() == ErrorKind::Interrupted => continue,
+                Err(err)
+                    if stop.is_some()
+                        && matches!(err.kind(), ErrorKind::TimedOut | ErrorKind::WouldBlock) =>
+                {
+                    continue;
+                }
                 Err(err) if matches!(err.kind(), ErrorKind::TimedOut | ErrorKind::WouldBlock) => {
                     return Err(LanError::new("disconnected"));
                 }
@@ -297,10 +449,16 @@ pub fn accept_tls_until(
         }
     }
     while stream.conn.wants_write() {
-        set_deadline_timeout(&stream.sock, deadline)?;
+        set_slice_timeout(&stream.sock, deadline, stop)?;
         match stream.conn.write_tls(&mut stream.sock) {
             Ok(_) => {}
             Err(err) if err.kind() == ErrorKind::Interrupted => continue,
+            Err(err)
+                if stop.is_some()
+                    && matches!(err.kind(), ErrorKind::TimedOut | ErrorKind::WouldBlock) =>
+            {
+                continue;
+            }
             Err(err) if matches!(err.kind(), ErrorKind::TimedOut | ErrorKind::WouldBlock) => {
                 return Err(LanError::new("disconnected"));
             }
@@ -313,20 +471,103 @@ pub fn accept_tls_until(
     Ok(stream)
 }
 
+#[cfg(test)]
 pub fn connect_tls(
     tcp: std::net::TcpStream,
     identity: &Identity,
     server_pin: [u8; 32],
 ) -> Result<ClientStream, LanError> {
+    connect_tls_until(
+        tcp,
+        identity,
+        server_pin,
+        Instant::now() + Duration::from_secs(10),
+        None,
+    )
+}
+
+pub fn connect_tls_until(
+    tcp: std::net::TcpStream,
+    identity: &Identity,
+    server_pin: [u8; 32],
+    deadline: Instant,
+    stop: Option<&AtomicBool>,
+) -> Result<ClientStream, LanError> {
     let name = ServerName::try_from("holdover.local").map_err(|_| LanError::new("tls"))?;
     let conn = ClientConnection::new(client_config(identity, server_pin)?, name)
         .map_err(|_| LanError::new("tls"))?;
     let mut stream = StreamOwned::new(conn, tcp);
-    stream
-        .conn
-        .complete_io(&mut stream.sock)
-        .map_err(|err| handshake_error(&err))?;
+    while stream.conn.is_handshaking() {
+        while stream.conn.wants_write() {
+            set_slice_timeout(&stream.sock, deadline, stop)?;
+            match stream.conn.write_tls(&mut stream.sock) {
+                Ok(_) => {}
+                Err(err) if err.kind() == ErrorKind::Interrupted => continue,
+                Err(err)
+                    if stop.is_some()
+                        && matches!(err.kind(), ErrorKind::TimedOut | ErrorKind::WouldBlock) =>
+                {
+                    continue;
+                }
+                Err(err) if matches!(err.kind(), ErrorKind::TimedOut | ErrorKind::WouldBlock) => {
+                    return Err(LanError::new("disconnected"));
+                }
+                Err(err) => return Err(handshake_error(&err)),
+            }
+        }
+        if !stream.conn.is_handshaking() {
+            break;
+        }
+        if stream.conn.wants_read() {
+            set_slice_timeout(&stream.sock, deadline, stop)?;
+            match stream.conn.read_tls(&mut stream.sock) {
+                Ok(0) => return Err(LanError::new("tls")),
+                Ok(_) => {
+                    stream
+                        .conn
+                        .process_new_packets()
+                        .map_err(|err| tls_error(&err))?;
+                }
+                Err(err) if err.kind() == ErrorKind::Interrupted => continue,
+                Err(err)
+                    if stop.is_some()
+                        && matches!(err.kind(), ErrorKind::TimedOut | ErrorKind::WouldBlock) =>
+                {
+                    continue;
+                }
+                Err(err) if matches!(err.kind(), ErrorKind::TimedOut | ErrorKind::WouldBlock) => {
+                    return Err(LanError::new("disconnected"));
+                }
+                Err(err) => return Err(handshake_error(&err)),
+            }
+        }
+    }
+    while stream.conn.wants_write() {
+        set_slice_timeout(&stream.sock, deadline, stop)?;
+        match stream.conn.write_tls(&mut stream.sock) {
+            Ok(_) => {}
+            Err(err) if err.kind() == ErrorKind::Interrupted => continue,
+            Err(err)
+                if stop.is_some()
+                    && matches!(err.kind(), ErrorKind::TimedOut | ErrorKind::WouldBlock) =>
+            {
+                continue;
+            }
+            Err(err) if matches!(err.kind(), ErrorKind::TimedOut | ErrorKind::WouldBlock) => {
+                return Err(LanError::new("disconnected"));
+            }
+            Err(err) => return Err(handshake_error(&err)),
+        }
+    }
     Ok(stream)
+}
+
+fn tls_error(err: &rustls::Error) -> LanError {
+    if err.to_string().contains("pair-pin") {
+        LanError::new("pair-pin")
+    } else {
+        LanError::new("tls")
+    }
 }
 
 /// A verifier rejection is a pin mismatch. Every other handshake failure
@@ -636,5 +877,47 @@ mod tests {
             "slow-loris hello read exceeded deadline: {elapsed:?}"
         );
         let _ = client.join();
+    }
+
+    #[test]
+    fn connect_tls_until_enforces_deadline_against_slow_loris() {
+        use std::io::Write;
+        use std::net::{TcpListener, TcpStream};
+        use std::thread;
+        use std::time::{Duration, Instant};
+
+        let client_id = crate::identity::new_identity("cli", "Client").unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let server = thread::spawn(move || {
+            let (mut tcp, _) = listener.accept().unwrap();
+            let header = [0x16u8, 0x03, 0x03, 0x02, 0x00];
+            let _ = tcp.write_all(&header);
+            for _ in 0..30 {
+                thread::sleep(Duration::from_millis(40));
+                if tcp.write_all(&[0x02]).is_err() {
+                    break;
+                }
+            }
+        });
+
+        let tcp = TcpStream::connect(addr).unwrap();
+        let started = Instant::now();
+        let err = super::connect_tls_until(
+            tcp,
+            &client_id,
+            [0u8; 32],
+            started + Duration::from_millis(200),
+            None,
+        )
+        .unwrap_err();
+        let elapsed = started.elapsed();
+        assert_eq!(err.code, "disconnected");
+        assert!(
+            elapsed < Duration::from_millis(800),
+            "slow-loris client TLS handshake exceeded deadline: {elapsed:?}"
+        );
+        let _ = server.join();
     }
 }

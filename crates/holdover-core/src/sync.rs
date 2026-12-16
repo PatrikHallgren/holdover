@@ -28,7 +28,7 @@ pub const RECORD_KINDS: &[&str] = &[
     "history",
 ];
 
-const COORD_KEYS: &[&str] = &[
+pub const COORD_KEYS: &[&str] = &[
     "latitude",
     "longitude",
     "grid_latitude",
@@ -445,8 +445,9 @@ pub fn copied_record(remote: &SyncRecord, stamp: &CopyStamp) -> SyncRecord {
     }
 }
 
-/// Rifle serials stay on the computer that already has them. Coordinates that
-/// were left out of the bundle stay on the local record too.
+/// Rifle serials stay on the computer that already has them (including inside
+/// rifle history snapshots). Coordinates that were left out of the bundle stay
+/// on the local record too.
 pub fn merge_private(
     kind: &str,
     local: Option<&Value>,
@@ -457,21 +458,7 @@ pub fn merge_private(
     let Some(local) = local else {
         return body;
     };
-    if kind == "rifle" {
-        let incoming_serial = body
-            .get("serial")
-            .and_then(|value| value.as_str())
-            .unwrap_or("");
-        let local_serial = local
-            .get("serial")
-            .and_then(|value| value.as_str())
-            .unwrap_or("");
-        if incoming_serial.is_empty() && !local_serial.is_empty() {
-            if let Some(object) = body.as_object_mut() {
-                object.insert("serial".into(), json!(local_serial));
-            }
-        }
-    }
+    restore_serial(kind, local, &mut body);
     if !include_location {
         restore_coords(local, &mut body);
     }
@@ -480,11 +467,7 @@ pub fn merge_private(
 
 pub fn comparable_body(kind: &str, body: &Value, strip_location: bool) -> Value {
     let mut copy = body.clone();
-    if kind == "rifle" {
-        if let Some(object) = copy.as_object_mut() {
-            object.insert("serial".into(), json!(""));
-        }
-    }
+    redact_serial(kind, &mut copy);
     if strip_location {
         strip_coords(&mut copy);
     }
@@ -492,13 +475,52 @@ pub fn comparable_body(kind: &str, body: &Value, strip_location: bool) -> Value 
 }
 
 pub fn strip_private(kind: &str, body: &mut Value, include_location: bool) {
+    redact_serial(kind, body);
+    if !include_location {
+        strip_coords(body);
+    }
+}
+
+fn redact_serial(kind: &str, body: &mut Value) {
     if kind == "rifle" {
         if let Some(object) = body.as_object_mut() {
             object.insert("serial".into(), json!(""));
         }
+    } else if kind == "history" && body.get("subject_kind").and_then(Value::as_str) == Some("rifle")
+    {
+        if let Some(snapshot) = body.get_mut("snapshot").and_then(Value::as_object_mut) {
+            snapshot.insert("serial".into(), json!(""));
+        }
     }
-    if !include_location {
-        strip_coords(body);
+}
+
+fn restore_serial(kind: &str, local: &Value, incoming: &mut Value) {
+    let restore_obj = |local_obj: &Map<String, Value>, incoming_obj: &mut Map<String, Value>| {
+        let incoming_serial = incoming_obj
+            .get("serial")
+            .and_then(|value| value.as_str())
+            .unwrap_or("");
+        let local_serial = local_obj
+            .get("serial")
+            .and_then(|value| value.as_str())
+            .unwrap_or("");
+        if incoming_serial.is_empty() && !local_serial.is_empty() {
+            incoming_obj.insert("serial".into(), json!(local_serial));
+        }
+    };
+    if kind == "rifle" {
+        if let (Some(l), Some(i)) = (local.as_object(), incoming.as_object_mut()) {
+            restore_obj(l, i);
+        }
+    } else if kind == "history"
+        && incoming.get("subject_kind").and_then(Value::as_str) == Some("rifle")
+    {
+        if let (Some(l), Some(i)) = (
+            local.get("snapshot").and_then(Value::as_object),
+            incoming.get_mut("snapshot").and_then(Value::as_object_mut),
+        ) {
+            restore_obj(l, i);
+        }
     }
 }
 
@@ -1184,5 +1206,30 @@ mod tests {
         assert_eq!(merged["grid_latitude"], 59.3);
         let with_place = merge_private("rifle", Some(&local), &incoming, true);
         assert!(with_place.get("grid_latitude").is_none());
+    }
+
+    #[test]
+    fn history_snapshot_redacts_and_restores_rifle_serial() {
+        let mut hist = json!({
+            "label": "rifle Tikka",
+            "subject_kind": "rifle",
+            "subject_id": "r1",
+            "snapshot": {"label": "Tikka", "serial": "SECRET-123"}
+        });
+        strip_private("history", &mut hist, true);
+        assert_eq!(hist["snapshot"]["serial"], "");
+
+        let raw = json!({
+            "label": "rifle Tikka",
+            "subject_kind": "rifle",
+            "subject_id": "r1",
+            "snapshot": {"label": "Tikka", "serial": "SECRET-123"}
+        });
+        assert_eq!(
+            comparable_body("history", &raw, true),
+            comparable_body("history", &hist, true)
+        );
+        let restored = merge_private("history", Some(&raw), &hist, true);
+        assert_eq!(restored["snapshot"]["serial"], "SECRET-123");
     }
 }

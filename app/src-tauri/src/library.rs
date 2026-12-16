@@ -239,6 +239,21 @@ pub fn validate_document(doc: &Value) -> Result<(), String> {
             return Err("bad-row".into());
         }
     }
+    if let Some(blobs) = doc.get("blobs") {
+        if !blobs.is_null() {
+            let Some(map) = blobs.as_object() else {
+                return Err("bad-row".into());
+            };
+            for (hash, value) in map {
+                if hash.len() != 64
+                    || !hash.bytes().all(|b| b.is_ascii_hexdigit())
+                    || !value.is_string()
+                {
+                    return Err("bad-row".into());
+                }
+            }
+        }
+    }
     Ok(())
 }
 
@@ -260,17 +275,36 @@ fn push_row(out: &mut String, cells: &[&str]) {
     out.push('\n');
 }
 
-fn needs_formula_guard(cell: &str) -> bool {
-    let Some(first) = cell.as_bytes().first() else {
+fn is_formula_trigger(cell: &str) -> bool {
+    let Some(&first) = cell.as_bytes().first() else {
         return false;
     };
-    if !matches!(first, b'=' | b'+' | b'-' | b'@') {
+    if matches!(first, b'\t' | b'\r' | b'\n') {
+        return true;
+    }
+    let trimmed =
+        cell.trim_start_matches(|ch: char| ch.is_ascii_whitespace() || ch.is_ascii_control());
+    let Some(&lead) = trimmed.as_bytes().first() else {
+        return false;
+    };
+    if !matches!(lead, b'=' | b'+' | b'-' | b'@') {
         return false;
     }
-    if matches!(first, b'+' | b'-') && cell.parse::<f64>().is_ok_and(|n| n.is_finite()) {
+    // Keep bare signed finite numbers unguarded (no leading whitespace/control).
+    if trimmed.len() == cell.len()
+        && matches!(lead, b'+' | b'-')
+        && cell.parse::<f64>().is_ok_and(|n| n.is_finite())
+    {
         return false;
     }
     true
+}
+
+/// True when a cell must be prefixed with `'` on CSV export.
+/// Any literal leading apostrophe chain ahead of a formula trigger also gets
+/// one additional `'` so `strip_formula_guard` recovers the original text losslessly.
+fn needs_formula_guard(cell: &str) -> bool {
+    is_formula_trigger(cell.trim_start_matches('\''))
 }
 
 fn strip_formula_guard(cell: String) -> String {
@@ -423,11 +457,17 @@ mod tests {
         assert_eq!(escape_cell("@SUM(1,2)"), "\"'@SUM(1,2)\"");
         assert_eq!(escape_cell("-12.5"), "-12.5");
         assert_eq!(escape_cell("+3.2"), "+3.2");
+        assert_eq!(escape_cell("\t=1+1"), "'\t=1+1");
+        assert_eq!(escape_cell(" =1+1"), "' =1+1");
+        assert_eq!(escape_cell("'=1+1"), "''=1+1");
+        assert_eq!(escape_cell("''=1+1"), "'''=1+1");
+        assert_eq!(escape_cell("'hello"), "'hello");
 
         let mut doc = sample();
         doc["device_id"] = json!("=CMD|'/C calc'!A0");
         doc["rifles"][0]["id"] = json!("+rifle-1");
         doc["rifles"][0]["device_id"] = json!("@device-a");
+        doc["rifles"][0]["label"] = json!("'=literal-apostrophe-formula");
         let csv = document_to_csv(&doc).unwrap();
         assert!(csv.contains("'=CMD|'/C calc'!A0"), "{csv}");
         assert!(csv.contains("'+rifle-1"), "{csv}");
@@ -436,5 +476,20 @@ mod tests {
         assert_eq!(again["device_id"], "=CMD|'/C calc'!A0");
         assert_eq!(again["rifles"][0]["id"], "+rifle-1");
         assert_eq!(again["rifles"][0]["device_id"], "@device-a");
+        assert_eq!(again["rifles"][0]["label"], "'=literal-apostrophe-formula");
+
+        // Tab- and space-prefixed formulas round-trip losslessly too.
+        let mut ws_doc = sample();
+        ws_doc["device_id"] = json!("\t=1+1");
+        ws_doc["rifles"][0]["id"] = json!(" =2+2");
+        ws_doc["rifles"][0]["device_id"] = json!("'=3+3");
+        let ws_csv = document_to_csv(&ws_doc).unwrap();
+        assert!(ws_csv.contains("'\t=1+1"), "{ws_csv}");
+        assert!(ws_csv.contains("' =2+2"), "{ws_csv}");
+        assert!(ws_csv.contains("''=3+3"), "{ws_csv}");
+        let ws_again = csv_to_document(&ws_csv).unwrap();
+        assert_eq!(ws_again["device_id"], "\t=1+1");
+        assert_eq!(ws_again["rifles"][0]["id"], " =2+2");
+        assert_eq!(ws_again["rifles"][0]["device_id"], "'=3+3");
     }
 }
